@@ -11,7 +11,8 @@ export default defineConfig({
         manualChunks: {
           vendor: ['react', 'react-dom'],
           motion: ['framer-motion'],
-          icons: ['lucide-react']
+          icons: ['lucide-react'],
+          firebase: ['firebase/app', 'firebase/auth', 'firebase/database']
         }
       }
     }

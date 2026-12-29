@@ -10,9 +10,29 @@ import {
   getMinimumNextBid
 } from '../data/auctionRules.js';
 import { audioEngine } from '../components/AudioManager.jsx';
+import {
+  claimAuctionTeam,
+  createAuctionRoom,
+  isRealtimeConfigured,
+  joinAuctionRoom,
+  publishAuctionState,
+  publishAuctionTimer,
+  removeAuctionCommand,
+  sendAuctionCommand,
+  subscribeAuctionCommands,
+  subscribeAuctionRoom
+} from '../services/auctionRealtime.js';
 
 const STORAGE_KEY = 'ipl_mega_auction_2026_v2';
 const AuctionContext = createContext(null);
+
+function updateInviteUrl(inviteCode) {
+  if (typeof window === 'undefined') return;
+  const url = new URL(window.location.href);
+  if (inviteCode) url.searchParams.set('join', inviteCode);
+  else url.searchParams.delete('join');
+  window.history.replaceState(window.history.state, '', url.toString());
+}
 
 function createInitialTeamsState(rules) {
   const obj = {};
@@ -143,6 +163,7 @@ function auctionReducer(state, action) {
       return {
         ...fresh,
         aiRivalsEnabled: typeof action.aiRivalsEnabled === 'boolean' ? action.aiRivalsEnabled : false,
+        isHost: Boolean(action.isHost),
         screen: 'teams'
       };
     }
@@ -222,15 +243,19 @@ function auctionReducer(state, action) {
           };
         }
       }
-      const nextMyTeam = uniqueList.some((p) => p.teamId === state.myTeamId)
-        ? state.myTeamId
-        : uniqueList[0]?.teamId || null;
+      const nextMyTeam = Object.prototype.hasOwnProperty.call(action, 'myTeamId')
+        ? action.myTeamId
+        : uniqueList.some((p) => p.teamId === state.myTeamId)
+          ? state.myTeamId
+          : uniqueList[0]?.teamId || null;
 
       return {
         ...state,
         participants: uniqueList,
         teams: nextTeams,
-        myTeamId: nextMyTeam
+        myTeamId: action.myTeamId && uniqueList.some((participant) => participant.teamId === action.myTeamId)
+          ? action.myTeamId
+          : nextMyTeam
       };
     }
 
@@ -238,7 +263,7 @@ function auctionReducer(state, action) {
       return { ...state, waitingForTeams: true };
 
     case 'START_AUCTION': {
-      if (!state.myTeamId || !areAllTeamsSelected(state.participants)) return state;
+      if (state.screen !== 'teams' || !areAllTeamsSelected(state.participants)) return state;
       const nextPlayerId = state.currentPlayerId && !state.playerResults[state.currentPlayerId]
         ? state.currentPlayerId
         : findNextPlayerId(state.queue, state.playerResults, null);
@@ -266,8 +291,12 @@ function auctionReducer(state, action) {
 
     case 'PLACE_BID': {
       const { teamId, amountLakhs, participantName, isAI } = action;
-      // Human paddle strictly locked to myTeamId; AI rivals may bid only if aiRivalsEnabled and teamId !== myTeamId
-      if (!isAI && (!state.myTeamId || teamId !== state.myTeamId)) return state;
+      if (action.remoteUid) {
+        const owner = state.participants.find((participant) => participant.teamId === teamId);
+        if (!owner || owner.uid !== action.remoteUid) return state;
+      } else if (!isAI && (!state.myTeamId || teamId !== state.myTeamId)) {
+        return state;
+      }
       if (isAI && (!state.aiRivalsEnabled || teamId === state.myTeamId)) return state;
       const player = PLAYER_MAP[state.currentPlayerId];
       const teamState = state.teams[teamId];
@@ -568,7 +597,7 @@ function auctionReducer(state, action) {
     }
 
     case 'HYDRATE_SESSION':
-      return { ...action.state, timerRunning: false };
+      return { ...action.state, timerRunning: action.preserveTimer ? action.state.timerRunning : false };
 
     case 'RESET_ALL': {
       localStorage.removeItem(STORAGE_KEY);
@@ -589,6 +618,12 @@ export function AuctionProvider({ children }) {
     }
     return buildFreshState(DEFAULT_RULES);
   });
+  const [roomSession, setRoomSession] = useState(null);
+  const roomSessionRef = useRef(null);
+  const stateRef = useRef(state);
+  const lastPublishedStateRef = useRef(null);
+  const teamClaimPendingRef = useRef(false);
+  stateRef.current = state;
 
   const [muted, setMuted] = useState(false);
   const [volume, setVolume] = useState(0.65);
@@ -596,6 +631,12 @@ export function AuctionProvider({ children }) {
   const [toast, setToast] = useState(null);
   const timerRef = useRef(null);
   const autoNextRef = useRef(null);
+
+  const updateRoomSession = (session) => {
+    roomSessionRef.current = session;
+    setRoomSession(session);
+    lastPublishedStateRef.current = null;
+  };
 
   const speakLine = (text) => {
     if (!voiceAnnouncer || muted || typeof window === 'undefined' || !window.speechSynthesis) return;
@@ -631,25 +672,170 @@ export function AuctionProvider({ children }) {
 
   useEffect(() => {
     if (state.waitingForTeams && areAllTeamsSelected(state.participants)) {
+      if (roomSession && !roomSession.isHost) return;
       audioEngine.playHammer();
       dispatch({ type: 'START_AUCTION' });
     }
-  }, [state.waitingForTeams, state.participants]);
+  }, [state.waitingForTeams, state.participants, roomSession]);
+
+  useEffect(() => {
+    if (!roomSession) return undefined;
+    let active = true;
+    let unsubscribe = () => {};
+
+    subscribeAuctionRoom(roomSession.inviteCode, (room) => {
+      if (!room) {
+        showToast('This auction room is no longer available.', 'error');
+        return;
+      }
+
+      const participants = Object.values(room.participants || {}).sort(
+        (a, b) => TEAMS.findIndex((team) => team.id === a.teamId) - TEAMS.findIndex((team) => team.id === b.teamId)
+      );
+      const ownParticipant = participants.find((participant) => participant.uid === roomSession.uid);
+      const isHost = room.hostUid === roomSession.uid;
+      setRoomSession((current) => {
+        if (!current || current.inviteCode !== roomSession.inviteCode) return current;
+        if (current.hostUid === room.hostUid && current.isHost === isHost && current.teamId === (ownParticipant?.teamId || null)) {
+          return current;
+        }
+        const updated = { ...current, hostUid: room.hostUid, isHost, teamId: ownParticipant?.teamId || null };
+        roomSessionRef.current = updated;
+        return updated;
+      });
+
+      if (room.state) {
+        dispatch({
+          type: 'HYDRATE_SESSION',
+          preserveTimer: true,
+          state: {
+            ...room.state,
+            participants,
+            myTeamId: ownParticipant?.teamId || null,
+            isHost
+          }
+        });
+      }
+    }, (error) => {
+      showToast(`Auction sync failed: ${error.message}`, 'error');
+    }).then((stop) => {
+      if (active) unsubscribe = stop;
+      else stop();
+    }).catch((error) => {
+      showToast(`Could not connect to auction: ${error.message}`, 'error');
+    });
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [roomSession?.inviteCode, roomSession?.uid]);
+
+  useEffect(() => {
+    if (!roomSession?.isHost || state.inviteCode !== roomSession.inviteCode) return;
+    const sharedState = { ...state, myTeamId: null, isHost: false };
+    const { timerSeconds, timerRunning, ...stateWithoutTimer } = sharedState;
+    if (!lastPublishedStateRef.current || lastPublishedStateRef.current.inviteCode !== roomSession.inviteCode) {
+      lastPublishedStateRef.current = { inviteCode: roomSession.inviteCode, state: null, timer: null };
+    }
+
+    const stateSerialized = JSON.stringify(stateWithoutTimer);
+    if (stateSerialized !== lastPublishedStateRef.current.state) {
+      lastPublishedStateRef.current.state = stateSerialized;
+      publishAuctionState(roomSession.inviteCode, stateWithoutTimer).catch((error) => {
+        lastPublishedStateRef.current.state = null;
+        showToast(`Could not sync auction state: ${error.message}`, 'error');
+      });
+    }
+
+    const timer = { timerSeconds, timerRunning };
+    const timerSerialized = JSON.stringify(timer);
+    if (timerSerialized !== lastPublishedStateRef.current.timer) {
+      lastPublishedStateRef.current.timer = timerSerialized;
+      publishAuctionTimer(roomSession.inviteCode, state).catch((error) => {
+        lastPublishedStateRef.current.timer = null;
+        showToast(`Could not sync auction timer: ${error.message}`, 'error');
+      });
+    }
+  }, [state, roomSession]);
+
+  useEffect(() => {
+    if (!roomSession?.isHost) return undefined;
+    let active = true;
+    let unsubscribe = () => {};
+
+    subscribeAuctionCommands(roomSession.inviteCode, async (commandId, command) => {
+      const currentRoom = roomSessionRef.current;
+      const currentState = stateRef.current;
+      const participant = currentState.participants.find((entry) => entry.uid === command?.uid);
+      if (active && currentRoom?.isHost && participant) {
+        if (command.type === 'PLACE_BID' && command.teamId === participant.teamId) {
+          dispatch({
+            type: 'PLACE_BID',
+            teamId: participant.teamId,
+            participantName: participant.name,
+            amountLakhs: Number(command.amountLakhs),
+            remoteUid: participant.uid
+          });
+        } else if (command.type === 'ADD_CHAT_MESSAGE') {
+          const text = typeof command.text === 'string' ? command.text.trim().slice(0, 240) : '';
+          if (text) {
+            dispatch({
+              type: 'ADD_CHAT_MESSAGE',
+              sender: participant.name,
+              teamId: participant.teamId,
+              text,
+              isVoice: Boolean(command.isVoice),
+              isHost: false
+            });
+          }
+        } else if (command.type === 'RESOLVE_RTM' && currentState.rtmPrompt?.rtmTeamId === participant.teamId) {
+          dispatch({ type: 'RESOLVE_RTM', useRTM: Boolean(command.useRTM) });
+        } else if (command.type === 'PROPOSE_TRADE' && command.payload?.fromTeamId === participant.teamId) {
+          dispatch({ type: 'PROPOSE_TRADE', payload: command.payload });
+        } else if (command.type === 'RESOLVE_TRADE') {
+          const trade = currentState.trades.find((entry) => entry.id === command.tradeId);
+          if (trade && [trade.fromTeamId, trade.toTeamId].includes(participant.teamId)) {
+            dispatch({ type: 'RESOLVE_TRADE', tradeId: command.tradeId, accept: Boolean(command.accept) });
+          }
+        }
+      }
+
+      try {
+        await removeAuctionCommand(roomSession.inviteCode, commandId);
+      } catch (error) {
+        showToast(`Could not acknowledge auction action: ${error.message}`, 'error');
+      }
+    }, (error) => {
+      showToast(`Auction actions failed: ${error.message}`, 'error');
+    }).then((stop) => {
+      if (active) unsubscribe = stop;
+      else stop();
+    }).catch((error) => {
+      showToast(`Could not receive auction actions: ${error.message}`, 'error');
+    });
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [roomSession?.inviteCode, roomSession?.uid, roomSession?.isHost]);
 
   // Continuous 10-second countdown (no pause/resume!)
   useEffect(() => {
     clearInterval(timerRef.current);
+    if (roomSession && !roomSession.isHost) return undefined;
     if (state.screen === 'auction' && !state.auctionEnded && state.timerRunning && !state.rtmPrompt && !state.lastSaleBanner) {
       timerRef.current = setInterval(() => {
         dispatch({ type: 'TICK_TIMER' });
       }, 1000);
     }
     return () => clearInterval(timerRef.current);
-  }, [state.screen, state.auctionEnded, state.timerRunning, state.rtmPrompt, state.lastSaleBanner]);
+  }, [state.screen, state.auctionEnded, state.timerRunning, state.rtmPrompt, state.lastSaleBanner, roomSession]);
 
   const prevTimerRef = useRef(state.timerSeconds);
   useEffect(() => {
-    if (state.screen === 'auction' && !state.auctionEnded && state.timerRunning && !state.rtmPrompt && !state.lastSaleBanner) {
+    if ((!roomSession || roomSession.isHost) && state.screen === 'auction' && !state.auctionEnded && state.timerRunning && !state.rtmPrompt && !state.lastSaleBanner) {
       if (state.timerSeconds !== prevTimerRef.current) {
         if (state.timerSeconds <= 3 && state.timerSeconds > 0) {
           audioEngine.playTick(true);
@@ -665,7 +851,7 @@ export function AuctionProvider({ children }) {
       }
     }
     prevTimerRef.current = state.timerSeconds;
-  }, [state.timerSeconds, state.screen, state.auctionEnded, state.timerRunning, state.rtmPrompt, state.lastSaleBanner]);
+  }, [state.timerSeconds, state.screen, state.auctionEnded, state.timerRunning, state.rtmPrompt, state.lastSaleBanner, roomSession]);
 
   useEffect(() => {
     clearTimeout(autoNextRef.current);
@@ -679,30 +865,37 @@ export function AuctionProvider({ children }) {
       const t = TEAM_MAP[state.lastSaleBanner.teamId];
       audioEngine.playSold(state.lastSaleBanner.teamId);
       speakLine(`Sold! ${p?.name} to ${t?.name} for ${formatCurrency(state.lastSaleBanner.amountLakhs)}`);
-      autoNextRef.current = setTimeout(() => dispatch({ type: 'NEXT_PLAYER' }), state.rules.autoNextDelayMs || 2800);
+      if (!roomSession || roomSession.isHost) {
+        autoNextRef.current = setTimeout(() => dispatch({ type: 'NEXT_PLAYER' }), state.rules.autoNextDelayMs || 2800);
+      }
     } else if (state.lastSaleBanner?.type === 'unsold') {
       const p = PLAYER_MAP[state.lastSaleBanner.playerId];
       audioEngine.playUnsold();
       speakLine(`${p?.name} goes unsold`);
-      autoNextRef.current = setTimeout(() => dispatch({ type: 'NEXT_PLAYER' }), 2100);
+      if (!roomSession || roomSession.isHost) {
+        autoNextRef.current = setTimeout(() => dispatch({ type: 'NEXT_PLAYER' }), 2100);
+      }
     } else if (state.lastSaleBanner?.type === 'trade') {
       audioEngine.playTrade();
-      autoNextRef.current = setTimeout(() => dispatch({ type: 'CLEAR_BANNER' }), 2400);
+      if (!roomSession || roomSession.isHost) {
+        autoNextRef.current = setTimeout(() => dispatch({ type: 'CLEAR_BANNER' }), 2400);
+      }
     }
     return () => clearTimeout(autoNextRef.current);
-  }, [state.lastSaleBanner, state.rtmPrompt, state.rules.autoNextDelayMs]);
+  }, [state.lastSaleBanner, state.rtmPrompt, state.rules.autoNextDelayMs, roomSession]);
 
   useEffect(() => {
-    if (!state.surpriseActive) return;
+    if (!state.surpriseActive || (roomSession && !roomSession.isHost)) return;
     audioEngine.playSurprise();
     const t = setTimeout(() => dispatch({ type: 'CLEAR_SURPRISE' }), 2300);
     return () => clearTimeout(t);
-  }, [state.surpriseActive]);
+  }, [state.surpriseActive, roomSession]);
 
   // Smart AI rival bidding loop (does NOT reset on every 1s timerSeconds tick!)
   useEffect(() => {
     if (
       state.screen !== 'auction' ||
+      roomSession ||
       state.auctionEnded ||
       !state.timerRunning ||
       state.lastSaleBanner ||
@@ -748,26 +941,59 @@ export function AuctionProvider({ children }) {
     state.aiRivalsEnabled,
     state.currentPlayerId,
     state.currentBid,
-    state.myTeamId
+    state.myTeamId,
+    roomSession
   ]);
 
   const actions = useMemo(() => ({
-    setScreen: (screen) => dispatch({ type: 'SET_SCREEN', screen }),
-    newAuction: () => {
+    setScreen: (screen) => {
+      if (roomSession && screen === 'welcome') {
+        showToast('Leave this page open while the shared auction is running.', 'info');
+        return;
+      }
+      if (screen === 'welcome') updateInviteUrl(null);
+      dispatch({ type: 'SET_SCREEN', screen });
+    },
+    newAuction: async () => {
       audioEngine.playHammer();
-      dispatch({ type: 'NEW_AUCTION', aiRivalsEnabled: false });
+      if (!isRealtimeConfigured()) {
+        updateRoomSession(null);
+        const inviteCode = generateInviteCode();
+        updateInviteUrl(inviteCode);
+        dispatch({ type: 'NEW_AUCTION', inviteCode, aiRivalsEnabled: false });
+        showToast('Local auction started. Configure Firebase to invite teams across devices.', 'info');
+        return;
+      }
+
+      const inviteCode = generateInviteCode();
+      const initialState = buildFreshState(state.rules, inviteCode);
+      initialState.screen = 'teams';
+      initialState.aiRivalsEnabled = false;
+      try {
+        const room = await createAuctionRoom(inviteCode, { ...initialState, isHost: false });
+        updateRoomSession(room);
+        updateInviteUrl(inviteCode);
+        dispatch({ type: 'NEW_AUCTION', inviteCode, aiRivalsEnabled: false, isHost: true });
+      } catch (error) {
+        updateRoomSession(null);
+        showToast(`Could not create shared auction: ${error.message}`, 'error');
+      }
     },
     startSoloMode: () => {
+      updateRoomSession(null);
+      updateInviteUrl(null);
       audioEngine.playHammer();
       dispatch({ type: 'NEW_AUCTION', aiRivalsEnabled: true });
       showToast('Single Player vs 9 AI Franchises ready! Pick your team.', 'gold');
     },
     resumeAuction: () => {
+      updateRoomSession(null);
       const saved = loadSavedState();
       if (!saved) {
         showToast('No saved auction found in this browser.', 'error');
         return;
       }
+      updateInviteUrl(saved.inviteCode);
       dispatch({ type: 'HYDRATE_SESSION', state: saved });
       if (saved.auctionEnded) dispatch({ type: 'SET_SCREEN', screen: 'results' });
       else if (saved.participants.length > 0 && saved.myTeamId) dispatch({ type: 'SET_SCREEN', screen: 'auction' });
@@ -776,31 +1002,92 @@ export function AuctionProvider({ children }) {
     },
     joinByCode: (code) => {
       const clean = (code || '').trim().toUpperCase();
-      if (!clean) {
+      if (!/^IPL27-(?:[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{5}|[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{8})$/.test(clean)) {
         showToast('Enter a valid invitation code.', 'error');
         return false;
       }
+
+      if (isRealtimeConfigured()) {
+        updateInviteUrl(clean);
+        joinAuctionRoom(clean).then((room) => {
+          const participants = Object.values(room.room.participants || {});
+          updateRoomSession(room);
+          dispatch({
+            type: 'HYDRATE_SESSION',
+            preserveTimer: true,
+            state: {
+              ...room.room.state,
+              participants,
+              myTeamId: room.teamId,
+              isHost: room.isHost
+            }
+          });
+          showToast(`Joined shared auction ${clean}. Select your franchise.`, 'gold');
+        }).catch((error) => {
+          showToast(error.message, 'error');
+        });
+        return true;
+      }
+
       const saved = loadSavedState();
       if (saved && saved.inviteCode.toUpperCase() === clean) {
+        updateRoomSession(null);
+        updateInviteUrl(clean);
         dispatch({ type: 'HYDRATE_SESSION', state: saved });
         dispatch({ type: 'SET_SCREEN', screen: saved.auctionEnded ? 'results' : saved.participants.length > 0 ? 'auction' : 'teams' });
         showToast(`Joined local session ${clean}!`, 'gold');
         return true;
       }
+      updateRoomSession(null);
+      updateInviteUrl(clean);
       dispatch({ type: 'NEW_AUCTION', inviteCode: clean });
-      showToast(`Started local session for code ${clean} (frontend-only mode).`, 'info');
+      showToast(`Opened local copy for ${clean}. Configure Firebase to join a shared auction.`, 'info');
       return true;
     },
     updateRules: (rules) => {
+      if (roomSession && !roomSession.isHost) return;
       dispatch({ type: 'UPDATE_RULES', rules });
       showToast('Auction rules updated!', 'gold');
     },
-    setHostConfig: (cfg) => dispatch({ type: 'SET_HOST_CONFIG', ...cfg }),
-    selectDeviceTeam: (teamId, ownerName) => dispatch({ type: 'SELECT_DEVICE_TEAM', teamId, ownerName }),
-    setMyTeam: (teamId) => dispatch({ type: 'SELECT_DEVICE_TEAM', teamId }),
+    setHostConfig: (cfg) => {
+      if (roomSession && !roomSession.isHost && Object.prototype.hasOwnProperty.call(cfg, 'isHost')) return;
+      dispatch({ type: 'SET_HOST_CONFIG', ...cfg });
+    },
+    selectDeviceTeam: async (teamId, ownerName) => {
+      const activeRoom = roomSessionRef.current;
+      if (!activeRoom) {
+        dispatch({ type: 'SELECT_DEVICE_TEAM', teamId, ownerName });
+        return;
+      }
+      if (!TEAM_MAP[teamId]) {
+        showToast('Choose a valid franchise.', 'error');
+        return;
+      }
+      if (state.screen !== 'teams') {
+        showToast('Team selection is closed because the auction has started.', 'error');
+        return;
+      }
+      if (teamClaimPendingRef.current) return;
+      teamClaimPendingRef.current = true;
+      try {
+        const participants = await claimAuctionTeam(activeRoom.inviteCode, teamId, (ownerName || '').trim() || `${teamId} Owner`);
+        const updatedRoom = { ...activeRoom, teamId };
+        updateRoomSession(updatedRoom);
+        dispatch({ type: 'SET_PARTICIPANTS', participants, myTeamId: teamId });
+      } catch (error) {
+        showToast(error.message, 'error');
+      } finally {
+        teamClaimPendingRef.current = false;
+      }
+    },
+    setMyTeam: (teamId) => actions.selectDeviceTeam(teamId, ''),
     setParticipants: (participants) => dispatch({ type: 'SET_PARTICIPANTS', participants }),
     startAuction: () => {
-      if (state.participants.length === 0 || !state.myTeamId) {
+      if (roomSession && !roomSession.isHost) {
+        showToast('Only the auction host can start the auction.', 'error');
+        return;
+      }
+      if (state.participants.length === 0 || (!state.myTeamId && !roomSession)) {
         showToast('Please select your franchise first!', 'error');
         return;
       }
@@ -835,33 +1122,64 @@ export function AuctionProvider({ children }) {
         showToast(`Opening bid must be at least ${formatCurrency(player.basePrice)}.`, 'error');
         return false;
       }
+      const activeRoom = roomSessionRef.current;
+      if (activeRoom && !activeRoom.isHost) {
+        sendAuctionCommand(activeRoom.inviteCode, activeRoom.uid, { type: 'PLACE_BID', teamId, amountLakhs })
+          .then(() => showToast('Bid sent to the auction host.', 'info'))
+          .catch((error) => showToast(`Bid could not be sent: ${error.message}`, 'error'));
+        return true;
+      }
       audioEngine.playBid();
       dispatch({ type: 'PLACE_BID', teamId, amountLakhs, participantName: teamState.ownerName });
       speakLine(`${teamId} bids ${formatCurrency(amountLakhs)}`);
       return true;
     },
-    sellNow: () => dispatch({ type: 'RESOLVE_LOT' }),
-    resolveRTM: (useRTM) => dispatch({ type: 'RESOLVE_RTM', useRTM }),
+    sellNow: () => {
+      if (!roomSession || roomSession.isHost) dispatch({ type: 'RESOLVE_LOT' });
+    },
+    resolveRTM: (useRTM) => {
+      const activeRoom = roomSessionRef.current;
+      if (activeRoom && !activeRoom.isHost) {
+        sendAuctionCommand(activeRoom.inviteCode, activeRoom.uid, { type: 'RESOLVE_RTM', teamId: state.myTeamId, useRTM })
+          .catch((error) => showToast(`RTM response could not be sent: ${error.message}`, 'error'));
+        return;
+      }
+      dispatch({ type: 'RESOLVE_RTM', useRTM });
+    },
     endAuction: () => {
+      if (roomSession && !roomSession.isHost) return;
       audioEngine.playHammer();
       dispatch({ type: 'END_AUCTION' });
       showToast('Auction ended! Trade Center is now unlocked.', 'gold');
     },
     advanceAfterSale: () => {
-      dispatch({ type: 'NEXT_PLAYER' });
+      if (!roomSession || roomSession.isHost) dispatch({ type: 'NEXT_PLAYER' });
     },
     bringPlayerToBlock: (playerId) => {
-      if (!state.isHost) {
+      if (!state.isHost || (roomSession && !roomSession.isHost)) {
         showToast('Only Host can summon players manually.', 'error');
         return;
       }
       dispatch({ type: 'NEXT_PLAYER', playerId });
     },
-    triggerSurprise: () => dispatch({ type: 'TRIGGER_SURPRISE' }),
-    requeueUnsold: () => dispatch({ type: 'REQUEUE_UNSOLD' }),
+    triggerSurprise: () => {
+      if (!roomSession || roomSession.isHost) dispatch({ type: 'TRIGGER_SURPRISE' });
+    },
+    requeueUnsold: () => {
+      if (!roomSession || roomSession.isHost) dispatch({ type: 'REQUEUE_UNSOLD' });
+    },
     sendChatMessage: ({ text, teamId = state.myTeamId, sender = null, isHost = false, isVoice = false }) => {
       const clean = (text || '').trim();
       if (!clean) return;
+      const activeRoom = roomSessionRef.current;
+      if (activeRoom && !activeRoom.isHost) {
+        sendAuctionCommand(activeRoom.inviteCode, activeRoom.uid, { type: 'ADD_CHAT_MESSAGE', teamId, text: clean, isVoice })
+          .then(() => {
+            if (isVoice) showToast('Voice message posted to auction chat!', 'gold');
+          })
+          .catch((error) => showToast(`Chat message could not be sent: ${error.message}`, 'error'));
+        return;
+      }
       const ownerName = isHost ? state.hostName || 'HOST' : state.teams[teamId]?.ownerName || teamId || 'Spectator';
       dispatch({ type: 'ADD_CHAT_MESSAGE', sender: sender || ownerName, teamId: isHost ? null : teamId, isHost, isVoice, text: clean });
       if (isVoice) showToast('Voice message posted to auction chat!', 'gold');
@@ -871,14 +1189,29 @@ export function AuctionProvider({ children }) {
         showToast('Trades unlock after the auction concludes!', 'error');
         return;
       }
+      const activeRoom = roomSessionRef.current;
+      if (activeRoom && !activeRoom.isHost) {
+        sendAuctionCommand(activeRoom.inviteCode, activeRoom.uid, { type: 'PROPOSE_TRADE', teamId: payload.fromTeamId, payload })
+          .then(() => showToast('Trade proposal sent!', 'gold'))
+          .catch((error) => showToast(`Trade proposal could not be sent: ${error.message}`, 'error'));
+        return;
+      }
       dispatch({ type: 'PROPOSE_TRADE', payload });
       showToast('Trade proposal sent!', 'gold');
     },
     resolveTrade: (tradeId, accept) => {
+      const activeRoom = roomSessionRef.current;
+      if (activeRoom && !activeRoom.isHost) {
+        sendAuctionCommand(activeRoom.inviteCode, activeRoom.uid, { type: 'RESOLVE_TRADE', teamId: state.myTeamId, tradeId, accept })
+          .catch((error) => showToast(`Trade response could not be sent: ${error.message}`, 'error'));
+        return;
+      }
       dispatch({ type: 'RESOLVE_TRADE', tradeId, accept });
       showToast(accept ? 'Trade accepted & rosters updated!' : 'Trade proposal rejected.', accept ? 'gold' : 'info');
     },
     resetAll: () => {
+      updateRoomSession(null);
+      updateInviteUrl(null);
       dispatch({ type: 'RESET_ALL' });
       setSavedExists(false);
       showToast('Auction data cleared.', 'info');
@@ -902,7 +1235,7 @@ export function AuctionProvider({ children }) {
       audioEngine.setVolume(v);
     },
     showToast
-  }), [state.currentPlayerId, state.currentBid, state.teams, state.rules, state.myTeamId, state.participants, state.auctionEnded, state.isHost, state.hostName, voiceAnnouncer, muted, volume]);
+  }), [state.currentPlayerId, state.currentBid, state.teams, state.rules, state.myTeamId, state.participants, state.auctionEnded, state.isHost, state.hostName, state.screen, voiceAnnouncer, muted, volume, roomSession]);
 
   const stats = useMemo(() => {
     const entries = Object.entries(state.playerResults);
@@ -943,7 +1276,7 @@ export function AuctionProvider({ children }) {
   }, [state.playerResults, state.teams]);
 
   return (
-    <AuctionContext.Provider value={{ state, actions, stats, savedExists, muted, volume, voiceAnnouncer, toast }}>
+    <AuctionContext.Provider value={{ state, actions, stats, savedExists, muted, volume, voiceAnnouncer, toast, roomSession, realtimeConfigured: isRealtimeConfigured() }}>
       {children}
     </AuctionContext.Provider>
   );

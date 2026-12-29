@@ -87,8 +87,13 @@ export function getMinimumNextBid(currentBidLakhs, basePriceLakhs, hasBid) {
 export function generateInviteCode() {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   let code = 'IPL27-';
-  for (let i = 0; i < 5; i++) {
-    code += chars.charAt(Math.floor(Math.random() * chars.length));
+  const randomValues = new Uint32Array(8);
+  if (globalThis.crypto?.getRandomValues) globalThis.crypto.getRandomValues(randomValues);
+  else randomValues.forEach((_, index) => {
+    randomValues[index] = Math.floor(Math.random() * 0x100000000);
+  });
+  for (const value of randomValues) {
+    code += chars.charAt(value % chars.length);
   }
   return code;
 }

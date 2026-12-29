@@ -65,7 +65,7 @@ function StadiumBackdrop() {
 }
 
 function AuctionAppShell() {
-  const { state, actions, stats, savedExists, muted, volume, voiceAnnouncer, toast } = useAuction();
+  const { state, actions, stats, savedExists, muted, volume, voiceAnnouncer, toast, roomSession, realtimeConfigured } = useAuction();
   const [modal, setModal] = useState(null); // 'pool' | 'trade' | 'replay' | 'share' | 'settings' | 'rules' | null
 
   return (
@@ -146,7 +146,10 @@ function AuctionAppShell() {
                 onResume={actions.resumeAuction}
                 onJoinCode={actions.joinByCode}
                 onOpenRules={() => setModal('rules')}
-                onOpenShare={() => setModal('share')}
+                onOpenShare={async () => {
+                  if (!roomSession) await actions.newAuction();
+                  setModal('share');
+                }}
               />
             </motion.div>
           )}
@@ -157,6 +160,8 @@ function AuctionAppShell() {
                 myTeamId={state.myTeamId}
                 participants={state.participants}
                 waitingForTeams={state.waitingForTeams}
+                isSharedRoom={Boolean(roomSession)}
+                isRoomHost={Boolean(roomSession?.isHost)}
                 isHost={state.isHost}
                 hostName={state.hostName}
                 aiRivalsEnabled={state.aiRivalsEnabled}
@@ -245,6 +250,8 @@ function AuctionAppShell() {
         <WhatsAppShare
           inviteCode={state.inviteCode}
           initialPurseLakhs={state.rules.initialPurseLakhs}
+          isSharedRoom={Boolean(roomSession)}
+          realtimeConfigured={realtimeConfigured}
           onClose={() => setModal(null)}
           onShowToast={actions.showToast}
         />

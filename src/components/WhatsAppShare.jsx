@@ -4,7 +4,7 @@ import { QRCodeSVG } from 'qrcode.react';
 import { useState } from 'react';
 import { formatCurrency } from '../data/auctionRules.js';
 
-export function WhatsAppShare({ inviteCode, initialPurseLakhs, onClose, onShowToast }) {
+export function WhatsAppShare({ inviteCode, initialPurseLakhs, isSharedRoom, realtimeConfigured, onClose, onShowToast }) {
   const [copiedLink, setCopiedLink] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
 
@@ -111,12 +111,18 @@ Let the bidding war begin!`;
             Share Auction on WhatsApp
           </a>
 
-          {/* Honest frontend-only notice */}
-          <div className="flex items-start gap-2 rounded-xl border border-amber-400/30 bg-amber-500/10 p-3 text-[11px] leading-relaxed text-amber-200/90">
-            <Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
+          <div className={`flex items-start gap-2 rounded-xl border p-3 text-[11px] leading-relaxed ${
+            isSharedRoom
+              ? 'border-emerald-400/30 bg-emerald-500/10 text-emerald-200/90'
+              : 'border-amber-400/30 bg-amber-500/10 text-amber-200/90'
+          }`}>
+            <Info className="mt-0.5 h-4 w-4 shrink-0" />
             <span>
-              <strong>Invite link:</strong> Opening this link takes your friend directly to team selection with this game code.
-              Live game state is not shared across devices until a backend is configured.
+              {isSharedRoom
+                ? 'Shared auction is live. Team selections, bids, chat, and auction progress sync across participants.'
+                : realtimeConfigured
+                  ? 'Start a new shared auction before inviting participants. This code is not connected to a live room.'
+                  : 'Firebase is not configured. This link opens a separate local copy; team selections and bids will not sync across devices.'}
             </span>
           </div>
         </div>

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { motion } from 'framer-motion';
 import { Gavel, Play, Users, Share2, ShieldCheck, Trophy, Zap, ArrowRight, BookOpen, Bot } from 'lucide-react';
 import { TEAMS } from '../data/teams.js';
@@ -12,15 +12,14 @@ export function WelcomeScreen({ savedExists, inviteCode, onStartNew, onStartSolo
     }
     return '';
   });
+  const autoJoinHandledRef = useRef(false);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    const url = new URL(window.location.href);
-    const invitedCode = url.searchParams.get('join')?.trim();
+    if (autoJoinHandledRef.current) return;
+    const invitedCode = new URL(window.location.href).searchParams.get('join')?.trim();
     if (!invitedCode) return;
-
-    url.searchParams.delete('join');
-    window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`);
+    autoJoinHandledRef.current = true;
     onJoinCode(invitedCode);
   }, [onJoinCode]);
 
@@ -117,7 +116,7 @@ export function WelcomeScreen({ savedExists, inviteCode, onStartNew, onStartSolo
               type="text"
               value={codeInput}
               onChange={(e) => setCodeInput(e.target.value.toUpperCase())}
-              placeholder="Enter Code (e.g. IPL27-X9K2P)"
+              placeholder="Enter Code (e.g. IPL27-AB12CD34)"
               className="flex-1 rounded-xl border border-slate-700 bg-slate-950/80 px-4 py-2.5 font-mono text-sm uppercase tracking-wider text-white placeholder-slate-500 outline-none focus:border-amber-400"
             />
             <button

@@ -11,6 +11,8 @@ export function TeamSelection({
   myTeamId,
   participants,
   waitingForTeams,
+  isSharedRoom,
+  isRoomHost,
   isHost,
   hostName,
   aiRivalsEnabled,
@@ -36,7 +38,7 @@ export function TeamSelection({
       <div className="mb-4 flex flex-col justify-between gap-3 sm:flex-row sm:items-end">
         <div>
           <div className="text-[10px] font-bold uppercase tracking-[0.26em] text-amber-400">
-            Single-Device Lock • Choose 1 Franchise
+            {isSharedRoom ? 'Live Auction Room • One Franchise Per Participant' : 'Choose 1 Franchise'}
           </div>
           <h2 className="font-display text-3xl font-extrabold uppercase tracking-tight text-white sm:text-4xl">
             Select Your IPL Team
@@ -77,6 +79,7 @@ export function TeamSelection({
             <input
               type="checkbox"
               checked={isHost}
+              disabled={isSharedRoom}
               onChange={(e) => onSetHostConfig({ isHost: e.target.checked })}
               className="h-3.5 w-3.5 accent-amber-400"
             />
@@ -87,6 +90,7 @@ export function TeamSelection({
             <input
               type="text"
               value={hostName}
+              disabled={isSharedRoom && !isRoomHost}
               onChange={(e) => onSetHostConfig({ hostName: e.target.value })}
               placeholder="Host Name"
               className="w-28 rounded-xl border border-amber-400/40 bg-slate-950/80 px-2.5 py-2 text-xs text-white outline-none focus:border-amber-300"
@@ -99,17 +103,22 @@ export function TeamSelection({
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-5 sm:gap-3">
         {TEAMS.map((team) => {
           const isMine = myTeamId === team.id;
+          const owner = participants.find((participant) => participant.teamId === team.id);
+          const isTaken = Boolean(owner && !isMine);
           return (
             <motion.button
               key={team.id}
               type="button"
-              whileHover={{ y: -2 }}
-              whileTap={{ scale: 0.97 }}
+              disabled={isTaken}
+              whileHover={!isTaken ? { y: -2 } : undefined}
+              whileTap={!isTaken ? { scale: 0.97 } : undefined}
               onClick={() => handlePickTeam(team.id)}
               className={`relative flex flex-col items-center rounded-xl border bg-gradient-to-br p-2.5 text-center transition sm:rounded-2xl sm:p-3 ${team.gradient} ${
                 isMine
                   ? 'border-amber-400 shadow-[0_0_24px_rgba(245,158,11,0.45)] ring-1 ring-amber-300/60'
-                  : 'border-slate-700/60 opacity-85 hover:border-slate-500 hover:opacity-100'
+                  : isTaken
+                    ? 'cursor-not-allowed border-emerald-500/50 opacity-70'
+                    : 'border-slate-700/60 opacity-85 hover:border-slate-500 hover:opacity-100'
               }`}
             >
               {isMine && (
@@ -117,10 +126,15 @@ export function TeamSelection({
                   <Lock className="h-2.5 w-2.5" /> YOURS
                 </span>
               )}
+              {isTaken && (
+                <span className="absolute right-2 top-2 rounded-full bg-emerald-500 px-1.5 py-0.5 text-[9px] font-black text-slate-950">
+                  SELECTED
+                </span>
+              )}
 
               <TeamLogo teamId={team.id} size={48} />
               <div className="mt-1.5 font-display text-base font-extrabold leading-tight text-white">{team.shortName}</div>
-              <div className="line-clamp-1 text-[10px] text-slate-300">{team.name}</div>
+              <div className="line-clamp-1 text-[10px] text-slate-300">{isTaken ? owner.name : team.name}</div>
               <div className="mt-1.5 flex items-center gap-1 rounded-full bg-slate-950/60 px-2 py-0.5 text-[9px] font-medium text-slate-300">
                 <Volume2 className="h-2.5 w-2.5 text-amber-300" />
                 {team.motto}
@@ -152,14 +166,18 @@ export function TeamSelection({
             </span>
           )}
           <motion.button
-            whileHover={myTeamId ? { scale: 1.02 } : undefined}
-            whileTap={myTeamId ? { scale: 0.98 } : undefined}
+            whileHover={myTeamId && (!isSharedRoom || isRoomHost) ? { scale: 1.02 } : undefined}
+            whileTap={myTeamId && (!isSharedRoom || isRoomHost) ? { scale: 0.98 } : undefined}
             type="button"
-            disabled={!myTeamId || waitingForTeams}
+            disabled={!myTeamId || waitingForTeams || (isSharedRoom && !isRoomHost)}
             onClick={onStartAuction}
             className="animate-border-glow flex w-full items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-amber-500 via-yellow-400 to-amber-500 px-7 py-3 font-display text-lg font-extrabold uppercase tracking-wider text-slate-950 disabled:cursor-not-allowed disabled:opacity-40 sm:w-auto"
           >
-            {waitingForTeams ? 'Waiting for Teams' : 'Enter Live Auction'} <ArrowRight className="h-5 w-5" />
+            {waitingForTeams
+              ? 'Waiting for Teams'
+              : isSharedRoom && !isRoomHost
+                ? 'Waiting for Host'
+                : 'Enter Live Auction'} <ArrowRight className="h-5 w-5" />
           </motion.button>
         </div>
       </div>
