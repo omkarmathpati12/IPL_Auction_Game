@@ -99,6 +99,71 @@ function buildFreshState(rules = DEFAULT_RULES, inviteCode = generateInviteCode(
   };
 }
 
+function isRecord(value) {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+function normalizeSessionState(session, fallbackState, preserveTimer = false) {
+  const saved = isRecord(session) ? session : {};
+  const rules = { ...DEFAULT_RULES, ...(isRecord(saved.rules) ? saved.rules : {}) };
+  const initialTeams = createInitialTeamsState(rules);
+  const savedTeams = isRecord(saved.teams) ? saved.teams : {};
+  const teams = {};
+
+  for (const team of TEAMS) {
+    const stored = isRecord(savedTeams[team.id]) ? savedTeams[team.id] : {};
+    const initial = initialTeams[team.id];
+    teams[team.id] = {
+      ...initial,
+      ...stored,
+      teamId: team.id,
+      ownerName: typeof stored.ownerName === 'string' ? stored.ownerName : initial.ownerName,
+      isActive: Boolean(stored.isActive),
+      purseLakhs: Number.isFinite(stored.purseLakhs) ? stored.purseLakhs : initial.purseLakhs,
+      spentLakhs: Number.isFinite(stored.spentLakhs) ? stored.spentLakhs : 0,
+      rtmRemaining: Number.isFinite(stored.rtmRemaining) ? stored.rtmRemaining : initial.rtmRemaining,
+      playerIds: Array.isArray(stored.playerIds) ? stored.playerIds : [],
+      bidsCount: Number.isFinite(stored.bidsCount) ? stored.bidsCount : 0
+    };
+  }
+
+  return {
+    ...fallbackState,
+    ...saved,
+    inviteCode: typeof saved.inviteCode === 'string' ? saved.inviteCode : fallbackState.inviteCode,
+    screen: ['welcome', 'teams', 'auction', 'results'].includes(saved.screen) ? saved.screen : fallbackState.screen,
+    rules,
+    participants: Array.isArray(saved.participants) ? saved.participants : [],
+    waitingForTeams: Boolean(saved.waitingForTeams),
+    myTeamId: TEAM_MAP[saved.myTeamId] ? saved.myTeamId : null,
+    aiRivalsEnabled: typeof saved.aiRivalsEnabled === 'boolean' ? saved.aiRivalsEnabled : fallbackState.aiRivalsEnabled,
+    isHost: Boolean(saved.isHost),
+    hostName: typeof saved.hostName === 'string' ? saved.hostName : fallbackState.hostName,
+    teams,
+    queue: Array.isArray(saved.queue) ? saved.queue : fallbackState.queue,
+    currentPlayerId: Object.prototype.hasOwnProperty.call(saved, 'currentPlayerId')
+      ? saved.currentPlayerId
+      : saved.auctionEnded || saved.screen === 'results'
+        ? null
+        : fallbackState.currentPlayerId,
+    playerResults: isRecord(saved.playerResults) ? saved.playerResults : {},
+    currentBid: isRecord(saved.currentBid) ? saved.currentBid : null,
+    currentBidsLog: Array.isArray(saved.currentBidsLog) ? saved.currentBidsLog : [],
+    recentTwoTeams: Array.isArray(saved.recentTwoTeams) ? saved.recentTwoTeams : [],
+    timerSeconds: Number.isFinite(saved.timerSeconds) ? saved.timerSeconds : rules.countdownSeconds,
+    timerRunning: preserveTimer && Boolean(saved.timerRunning),
+    auctionEnded: Boolean(saved.auctionEnded),
+    rtmPrompt: isRecord(saved.rtmPrompt) ? saved.rtmPrompt : null,
+    trades: Array.isArray(saved.trades) ? saved.trades : [],
+    chatMessages: Array.isArray(saved.chatMessages) ? saved.chatMessages : fallbackState.chatMessages,
+    commentary: typeof saved.commentary === 'string' ? saved.commentary : fallbackState.commentary,
+    commentaryFeed: Array.isArray(saved.commentaryFeed) ? saved.commentaryFeed : [],
+    lastSaleBanner: isRecord(saved.lastSaleBanner) ? saved.lastSaleBanner : null,
+    surpriseActive: isRecord(saved.surpriseActive) ? saved.surpriseActive : null,
+    createdAt: Number.isFinite(saved.createdAt) ? saved.createdAt : fallbackState.createdAt
+  };
+}
+
 function loadSavedState() {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
@@ -601,7 +666,7 @@ function auctionReducer(state, action) {
     }
 
     case 'HYDRATE_SESSION':
-      return { ...action.state, timerRunning: action.preserveTimer ? action.state.timerRunning : false };
+      return normalizeSessionState(action.state, state, action.preserveTimer);
 
     case 'RESET_ALL': {
       localStorage.removeItem(STORAGE_KEY);
@@ -618,7 +683,14 @@ export function AuctionProvider({ children }) {
   const [state, dispatch] = useReducer(auctionReducer, undefined, () => {
     const saved = loadSavedState();
     if (saved) {
-      return { ...saved, screen: 'welcome', timerRunning: false, lastSaleBanner: null, surpriseActive: null };
+      const fallback = buildFreshState({ ...DEFAULT_RULES, ...(saved.rules || {}) }, saved.inviteCode);
+      return {
+        ...normalizeSessionState(saved, fallback),
+        screen: 'welcome',
+        timerRunning: false,
+        lastSaleBanner: null,
+        surpriseActive: null
+      };
     }
     return buildFreshState(DEFAULT_RULES);
   });
@@ -1000,7 +1072,7 @@ export function AuctionProvider({ children }) {
       updateInviteUrl(saved.inviteCode);
       dispatch({ type: 'HYDRATE_SESSION', state: saved });
       if (saved.auctionEnded) dispatch({ type: 'SET_SCREEN', screen: 'results' });
-      else if (saved.participants.length > 0 && saved.myTeamId) dispatch({ type: 'SET_SCREEN', screen: 'auction' });
+      else if (Array.isArray(saved.participants) && saved.participants.length > 0 && saved.myTeamId) dispatch({ type: 'SET_SCREEN', screen: 'auction' });
       else dispatch({ type: 'SET_SCREEN', screen: 'teams' });
       showToast('Previous auction resumed!', 'gold');
     },
@@ -1038,7 +1110,7 @@ export function AuctionProvider({ children }) {
         updateRoomSession(null);
         updateInviteUrl(clean);
         dispatch({ type: 'HYDRATE_SESSION', state: saved });
-        dispatch({ type: 'SET_SCREEN', screen: saved.auctionEnded ? 'results' : saved.participants.length > 0 ? 'auction' : 'teams' });
+        dispatch({ type: 'SET_SCREEN', screen: saved.auctionEnded ? 'results' : Array.isArray(saved.participants) && saved.participants.length > 0 ? 'auction' : 'teams' });
         showToast(`Joined local session ${clean}!`, 'gold');
         return true;
       }
@@ -1242,7 +1314,7 @@ export function AuctionProvider({ children }) {
   }), [state.currentPlayerId, state.currentBid, state.teams, state.rules, state.myTeamId, state.participants, state.auctionEnded, state.isHost, state.hostName, state.screen, voiceAnnouncer, muted, volume, roomSession]);
 
   const stats = useMemo(() => {
-    const entries = Object.entries(state.playerResults);
+    const entries = Object.entries(isRecord(state.playerResults) ? state.playerResults : {});
     const sold = entries.filter(([, r]) => r.status === 'sold');
     const unsold = entries.filter(([, r]) => r.status === 'unsold');
 
