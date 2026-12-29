@@ -1,16 +1,19 @@
-import React, { useState } from 'react';
 import { motion } from 'framer-motion';
-import { Share2, Copy, Check, X, MessageCircle, Info } from 'lucide-react';
+import { Check, Copy, Info, MessageCircle, Share2, X } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
+import { useState } from 'react';
 import { formatCurrency } from '../data/auctionRules.js';
 
 export function WhatsAppShare({ inviteCode, initialPurseLakhs, onClose, onShowToast }) {
   const [copiedLink, setCopiedLink] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
 
-  const shareUrl = typeof window !== 'undefined'
-    ? `${window.location.origin}${window.location.pathname}?join=${inviteCode}`
-    : `https://ipl-auction.local/?join=${inviteCode}`;
+  const shareUrl = (() => {
+    if (typeof window === 'undefined') return `https://ipl-auction.local/?join=${encodeURIComponent(inviteCode)}`;
+    const url = new URL(window.location.href);
+    url.searchParams.set('join', inviteCode);
+    return url.toString();
+  })();
 
   const message = `🏏 IPL MEGA AUCTION IS LIVE!
 
@@ -112,9 +115,8 @@ Let the bidding war begin!`;
           <div className="flex items-start gap-2 rounded-xl border border-amber-400/30 bg-amber-500/10 p-3 text-[11px] leading-relaxed text-amber-200/90">
             <Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
             <span>
-              <strong>Frontend-Only Sync Notice:</strong> There is no backend server. Friends on the{' '}
-              <em>same browser/device</em> share live state via localStorage. Opening the link on a different device starts an
-              independent local session with the same invite code so everyone can play along!
+              <strong>Invite link:</strong> Opening this link takes your friend directly to team selection with this game code.
+              Live game state is not shared across devices until a backend is configured.
             </span>
           </div>
         </div>

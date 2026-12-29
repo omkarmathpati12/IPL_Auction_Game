@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { motion } from 'framer-motion';
 import { Gavel, Play, Users, Share2, ShieldCheck, Trophy, Zap, ArrowRight, BookOpen, Bot } from 'lucide-react';
 import { TEAMS } from '../data/teams.js';
@@ -12,6 +12,17 @@ export function WelcomeScreen({ savedExists, inviteCode, onStartNew, onStartSolo
     }
     return '';
   });
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const url = new URL(window.location.href);
+    const invitedCode = url.searchParams.get('join')?.trim();
+    if (!invitedCode) return;
+
+    url.searchParams.delete('join');
+    window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`);
+    onJoinCode(invitedCode);
+  }, [onJoinCode]);
 
   const handleJoin = (e) => {
     e.preventDefault();
