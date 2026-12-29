@@ -1,0 +1,183 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Barlow Condensed", "Inter", system-ui, sans-serif;
+  --font-sans: "Inter", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+}
+
+@layer base {
+  :root {
+    color-scheme: dark;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: #040711;
+    color: #f1f5f9;
+    overflow-x: hidden;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: var(--font-display);
+  }
+}
+
+/* Custom slim scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: rgba(15, 23, 42, 0.4);
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(245, 158, 11, 0.35);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(245, 158, 11, 0.65);
+}
+
+/* Glassmorphism panels (lightweight blur for 60fps mobile scrolling) */
+.glass-panel {
+  background: linear-gradient(145deg, rgba(12, 20, 42, 0.88), rgba(6, 10, 24, 0.94));
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border: 1px solid rgba(148, 163, 184, 0.14);
+  box-shadow: 0 8px 24px -10px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+.glass-gold {
+  background: linear-gradient(145deg, rgba(28, 22, 10, 0.9), rgba(10, 12, 22, 0.95));
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  box-shadow: 0 0 22px -8px rgba(245, 158, 11, 0.22), inset 0 1px 0 rgba(253, 224, 71, 0.15);
+}
+
+/* Animated broadcast stadium background (pure CSS, GPU composited, low memory) */
+.stadium-bg {
+  background:
+    radial-gradient(ellipse 80% 45% at 50% 0%, rgba(30, 64, 175, 0.35), transparent 65%),
+    radial-gradient(ellipse 60% 40% at 15% 20%, rgba(245, 158, 11, 0.12), transparent 60%),
+    radial-gradient(ellipse 60% 40% at 85% 20%, rgba(14, 165, 233, 0.16), transparent 60%),
+    radial-gradient(ellipse 90% 55% at 50% 100%, rgba(15, 23, 42, 0.95), #03060f 75%);
+}
+
+@keyframes floodlightLeft {
+  0%, 100% { transform: rotate(-18deg) scaleX(1); opacity: 0.45; }
+  50% { transform: rotate(-8deg) scaleX(1.12); opacity: 0.72; }
+}
+
+@keyframes floodlightRight {
+  0%, 100% { transform: rotate(18deg) scaleX(1); opacity: 0.45; }
+  50% { transform: rotate(8deg) scaleX(1.12); opacity: 0.72; }
+}
+
+.beam-left {
+  transform-origin: top left;
+  animation: floodlightLeft 9s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.beam-right {
+  transform-origin: top right;
+  animation: floodlightRight 9s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+@keyframes floatParticle {
+  0% { transform: translateY(0) translateX(0); opacity: 0; }
+  15% { opacity: 0.75; }
+  85% { opacity: 0.45; }
+  100% { transform: translateY(-90vh) translateX(24px); opacity: 0; }
+}
+
+.particle-dot {
+  animation: floatParticle var(--dur, 12s) linear infinite;
+  animation-delay: var(--delay, 0s);
+  will-change: transform, opacity;
+}
+
+@keyframes goldShimmer {
+  0% { background-position: -200% center; }
+  100% { background-position: 200% center; }
+}
+
+.text-gold-shimmer {
+  background: linear-gradient(90deg, #f59e0b 0%, #fef08a 35%, #f59e0b 55%, #fde047 80%, #d97706 100%);
+  background-size: 200% auto;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: goldShimmer 4.5s linear infinite;
+}
+
+@keyframes borderGlow {
+  0%, 100% { box-shadow: 0 0 18px rgba(245, 158, 11, 0.25); }
+  50% { box-shadow: 0 0 34px rgba(245, 158, 11, 0.55); }
+}
+
+.animate-border-glow {
+  animation: borderGlow 2.4s ease-in-out infinite;
+}
+
+@keyframes pulseUrgent {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.06); }
+}
+
+.animate-urgent {
+  animation: pulseUrgent 0.6s ease-in-out infinite;
+}
+
+@keyframes confettiFall {
+  0% {
+    transform: translate3d(0, -10vh, 0) rotate(0deg);
+    opacity: 1;
+  }
+  100% {
+    transform: translate3d(var(--drift, 40px), 105vh, 0) rotate(var(--spin, 540deg));
+    opacity: 0;
+  }
+}
+
+.confetti-piece {
+  animation: confettiFall var(--cdur, 2.6s) cubic-bezier(0.22, 0.61, 0.36, 1) forwards;
+  animation-delay: var(--cdelay, 0s);
+  will-change: transform, opacity;
+}
+
+/* Reduced motion accessibility */
+@media (prefers-reduced-motion: reduce) {
+  .beam-left, .beam-right, .particle-dot, .text-gold-shimmer, .animate-border-glow, .animate-urgent {
+    animation: none !important;
+  }
+}
+
+/* Broadcast pitch grid overlay */
+.broadcast-grid {
+  background-image:
+    linear-gradient(rgba(56, 189, 248, 0.04) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(56, 189, 248, 0.04) 1px, transparent 1px);
+  background-size: 40px 40px;
+}
+
+/* Print report styling */
+@media print {
+  body {
+    background: #ffffff !important;
+    color: #0f172a !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+  .print-card {
+    background: #ffffff !important;
+    border: 1px solid #cbd5e1 !important;
+    color: #0f172a !important;
+    break-inside: avoid;
+    box-shadow: none !important;
+  }
+}

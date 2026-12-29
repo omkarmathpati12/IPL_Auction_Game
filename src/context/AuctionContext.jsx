@@ -1,0 +1,938 @@
+import React, { createContext, useContext, useEffect, useMemo, useReducer, useRef, useState } from 'react';
+import { TEAMS, TEAM_MAP } from '../data/teams.js';
+import { PLAYERS, PLAYER_MAP } from '../data/players.js';
+import {
+  DEFAULT_RULES,
+  buildUniqueAuctionQueue,
+  formatCurrency,
+  generateCommentary,
+  generateInviteCode,
+  getMinimumNextBid
+} from '../data/auctionRules.js';
+import { audioEngine } from '../components/AudioManager.jsx';
+
+const STORAGE_KEY = 'ipl_mega_auction_2026_v2';
+const AuctionContext = createContext(null);
+
+function createInitialTeamsState(rules) {
+  const obj = {};
+  for (const t of TEAMS) {
+    obj[t.id] = {
+      teamId: t.id,
+      ownerName: t.shortName,
+      isActive: false,
+      purseLakhs: rules.initialPurseLakhs,
+      spentLakhs: 0,
+      rtmRemaining: rules.rtmCardsPerTeam,
+      playerIds: [],
+      bidsCount: 0
+    };
+  }
+  return obj;
+}
+
+function buildFreshState(rules = DEFAULT_RULES, inviteCode = generateInviteCode()) {
+  const queue = buildUniqueAuctionQueue(PLAYERS);
+  return {
+    version: 2,
+    inviteCode,
+    screen: 'welcome', // 'welcome' | 'teams' | 'auction' | 'results'
+    rules: { ...rules },
+    participants: [], // Strictly 1 human team on this device (+ optional AI rivals)
+    myTeamId: null, // Strictly locked single team for this device
+    aiRivalsEnabled: true, // Simulates rival IPL franchises on single-device play
+    isHost: false,
+    hostName: 'Auction Host',
+    teams: createInitialTeamsState(rules),
+    queue,
+    currentPlayerId: queue[0] || null,
+    playerResults: {},
+    currentBid: null,
+    currentBidsLog: [],
+    recentTwoTeams: [],
+    timerSeconds: rules.countdownSeconds,
+    timerRunning: false,
+    auctionEnded: false, // Trades unlock strictly when true!
+    rtmPrompt: null,
+    trades: [],
+    chatMessages: [
+      {
+        id: 'sys_welcome',
+        sender: 'SYSTEM',
+        teamId: null,
+        isHost: true,
+        isVoice: false,
+        text: 'Welcome to the live IPL Mega Auction chat! Use quick reactions, text, or Mic Talk.',
+        ts: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      }
+    ],
+    commentary: 'Welcome to the IPL Mega Auction 2026 Live Broadcast!',
+    commentaryFeed: [],
+    lastSaleBanner: null,
+    surpriseActive: null,
+    createdAt: Date.now()
+  };
+}
+
+function loadSavedState() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || parsed.version !== 2 || !parsed.teams) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function pushCommentary(feed, text) {
+  const next = [
+    { id: Date.now() + Math.random(), text, ts: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) },
+    ...feed
+  ];
+  return next.slice(0, 12);
+}
+
+function findNextPlayerId(queue, playerResults, currentId) {
+  for (const id of queue) {
+    if (id !== currentId && !playerResults[id]) return id;
+  }
+  return null;
+}
+
+function canTeamBuyPlayer(teamState, player, amountLakhs, rules) {
+  if (!teamState || !player) return { ok: false, reason: 'Invalid team or player.' };
+  if (teamState.playerIds.length >= rules.maxSquadSize) {
+    return { ok: false, reason: `${teamState.teamId} squad is full (${rules.maxSquadSize}/${rules.maxSquadSize}).` };
+  }
+  if (player.isOverseas) {
+    const osCount = teamState.playerIds.filter((pid) => PLAYER_MAP[pid]?.isOverseas).length;
+    if (osCount >= rules.overseasLimit) {
+      return { ok: false, reason: `${teamState.teamId} reached overseas limit (${rules.overseasLimit}).` };
+    }
+  }
+  if (amountLakhs > teamState.purseLakhs) {
+    return { ok: false, reason: `Insufficient purse! Only ${formatCurrency(teamState.purseLakhs)} left.` };
+  }
+  return { ok: true };
+}
+
+function deduplicateParticipants(participants = []) {
+  const seen = new Set();
+  return participants.filter((p) => {
+    if (!p?.teamId || seen.has(p.teamId)) return false;
+    seen.add(p.teamId);
+    return true;
+  });
+}
+
+function auctionReducer(state, action) {
+  switch (action.type) {
+    case 'SET_SCREEN':
+      return { ...state, screen: action.screen, timerRunning: action.screen === 'auction' && !state.auctionEnded ? true : false };
+
+    case 'NEW_AUCTION': {
+      const fresh = buildFreshState(state.rules, action.inviteCode || generateInviteCode());
+      return { ...fresh, screen: 'teams' };
+    }
+
+    case 'UPDATE_RULES': {
+      const nextRules = { ...state.rules, ...action.rules };
+      const hasSales = Object.keys(state.playerResults).length > 0;
+      const nextTeams = { ...state.teams };
+      if (!hasSales) {
+        for (const tid of Object.keys(nextTeams)) {
+          nextTeams[tid] = {
+            ...nextTeams[tid],
+            purseLakhs: nextRules.initialPurseLakhs,
+            rtmRemaining: nextRules.rtmCardsPerTeam
+          };
+        }
+      }
+      return {
+        ...state,
+        rules: nextRules,
+        teams: nextTeams,
+        timerSeconds: state.currentBid ? state.timerSeconds : nextRules.countdownSeconds
+      };
+    }
+
+    case 'SET_HOST_CONFIG':
+      return {
+        ...state,
+        isHost: typeof action.isHost === 'boolean' ? action.isHost : state.isHost,
+        hostName: typeof action.hostName === 'string' ? action.hostName : state.hostName,
+        aiRivalsEnabled: typeof action.aiRivalsEnabled === 'boolean' ? action.aiRivalsEnabled : state.aiRivalsEnabled
+      };
+
+    case 'SELECT_DEVICE_TEAM': {
+      // Strictly ONE team per device! Replaces any previous selection on this device.
+      const { teamId, ownerName } = action;
+      if (!teamId || !TEAM_MAP[teamId]) return state;
+      const cleanName = (ownerName || '').trim() || `${teamId} Owner`;
+      const nextTeams = { ...state.teams };
+      for (const tid of Object.keys(nextTeams)) {
+        const isMine = tid === teamId;
+        const isAI = state.aiRivalsEnabled && !isMine;
+        nextTeams[tid] = {
+          ...nextTeams[tid],
+          isActive: isMine || isAI,
+          ownerName: isMine ? cleanName : isAI ? `${tid} (AI)` : TEAM_MAP[tid].shortName
+        };
+      }
+      const list = [{ id: 'device_owner', name: cleanName, teamId }];
+      if (state.aiRivalsEnabled) {
+        for (const t of TEAMS) {
+          if (t.id !== teamId) {
+            list.push({ id: `ai_${t.id}`, name: `${t.shortName} (AI)`, teamId: t.id, isAI: true });
+          }
+        }
+      }
+      return {
+        ...state,
+        myTeamId: teamId,
+        participants: list,
+        teams: nextTeams
+      };
+    }
+
+    case 'SET_PARTICIPANTS': {
+      const uniqueList = deduplicateParticipants(action.participants);
+      const nextTeams = { ...state.teams };
+      for (const tid of Object.keys(nextTeams)) {
+        nextTeams[tid] = { ...nextTeams[tid], isActive: false, ownerName: TEAM_MAP[tid].shortName };
+      }
+      for (const p of uniqueList) {
+        if (nextTeams[p.teamId]) {
+          nextTeams[p.teamId] = {
+            ...nextTeams[p.teamId],
+            isActive: true,
+            ownerName: p.name.trim() || TEAM_MAP[p.teamId].shortName
+          };
+        }
+      }
+      const nextMyTeam = uniqueList.some((p) => p.teamId === state.myTeamId)
+        ? state.myTeamId
+        : uniqueList[0]?.teamId || null;
+
+      return {
+        ...state,
+        participants: uniqueList,
+        teams: nextTeams,
+        myTeamId: nextMyTeam
+      };
+    }
+
+    case 'START_AUCTION': {
+      if (state.participants.length === 0 || !state.myTeamId) return state;
+      const nextPlayerId = state.currentPlayerId && !state.playerResults[state.currentPlayerId]
+        ? state.currentPlayerId
+        : findNextPlayerId(state.queue, state.playerResults, null);
+      const player = PLAYER_MAP[nextPlayerId];
+      const line = player
+        ? generateCommentary('new_player', { name: player.name, basePrice: player.basePrice, category: player.category, country: player.country })
+        : 'Auction complete!';
+
+      return {
+        ...state,
+        screen: nextPlayerId ? 'auction' : 'results',
+        auctionEnded: !nextPlayerId,
+        currentPlayerId: nextPlayerId,
+        currentBid: null,
+        currentBidsLog: [],
+        recentTwoTeams: [],
+        timerSeconds: state.rules.countdownSeconds,
+        timerRunning: Boolean(nextPlayerId),
+        rtmPrompt: null,
+        commentary: line,
+        commentaryFeed: pushCommentary(state.commentaryFeed, line)
+      };
+    }
+
+    case 'PLACE_BID': {
+      const { teamId, amountLakhs, participantName, isAI } = action;
+      // Human paddle strictly locked to myTeamId; AI rivals may bid only if aiRivalsEnabled and teamId !== myTeamId
+      if (!isAI && (!state.myTeamId || teamId !== state.myTeamId)) return state;
+      if (isAI && (!state.aiRivalsEnabled || teamId === state.myTeamId)) return state;
+      const player = PLAYER_MAP[state.currentPlayerId];
+      const teamState = state.teams[teamId];
+      if (!player || !teamState || state.auctionEnded || state.rtmPrompt || state.lastSaleBanner?.type === 'sold' || state.lastSaleBanner?.type === 'unsold') {
+        return state;
+      }
+
+      const minBid = getMinimumNextBid(state.currentBid?.amountLakhs || 0, player.basePrice, Boolean(state.currentBid));
+      if (state.currentBid && amountLakhs < minBid) return state;
+      if (!state.currentBid && amountLakhs < player.basePrice) return state;
+      if (!canTeamBuyPlayer(teamState, player, amountLakhs, state.rules).ok) return state;
+
+      const prevTeam = state.currentBid?.teamId;
+      const warTeams = prevTeam && prevTeam !== teamId
+        ? [prevTeam, teamId]
+        : state.recentTwoTeams.includes(teamId)
+          ? state.recentTwoTeams
+          : [...state.recentTwoTeams.slice(-1), teamId];
+
+      const isWar = warTeams.length === 2 && prevTeam && prevTeam !== teamId;
+      const line = generateCommentary('bid', {
+        teamShort: teamId,
+        teamName: TEAM_MAP[teamId].name,
+        playerName: player.name,
+        amount: amountLakhs,
+        war: isWar,
+        prevShort: prevTeam || ''
+      });
+
+      const bidEntry = {
+        teamId,
+        participantName: participantName || teamState.ownerName,
+        amountLakhs,
+        ts: Date.now()
+      };
+
+      return {
+        ...state,
+        teams: {
+          ...state.teams,
+          [teamId]: { ...teamState, bidsCount: (teamState.bidsCount || 0) + 1 }
+        },
+        currentBid: { amountLakhs, teamId, participantName: bidEntry.participantName },
+        currentBidsLog: [bidEntry, ...state.currentBidsLog].slice(0, 30),
+        recentTwoTeams: warTeams,
+        timerSeconds: state.rules.countdownSeconds, // Always resets cleanly to 10s
+        timerRunning: true,
+        commentary: line,
+        commentaryFeed: pushCommentary(state.commentaryFeed, line)
+      };
+    }
+
+    case 'TICK_TIMER': {
+      if (!state.timerRunning || state.auctionEnded || state.rtmPrompt || !state.currentPlayerId) return state;
+      const nextSec = Math.max(0, state.timerSeconds - 1);
+      let line = state.commentary;
+      let feed = state.commentaryFeed;
+      if (state.currentBid && (nextSec === 3 || nextSec === 2 || nextSec === 1)) {
+        const player = PLAYER_MAP[state.currentPlayerId];
+        line = generateCommentary(`tick_${nextSec}`, {
+          teamShort: state.currentBid.teamId,
+          playerName: player?.name || '',
+          amount: state.currentBid.amountLakhs
+        });
+        feed = pushCommentary(feed, line);
+      }
+      return { ...state, timerSeconds: nextSec, commentary: line, commentaryFeed: feed };
+    }
+
+    case 'RESOLVE_LOT': {
+      const player = PLAYER_MAP[state.currentPlayerId];
+      if (!player || state.rtmPrompt || state.auctionEnded) return state;
+
+      if (!state.currentBid) {
+        const line = generateCommentary('unsold', { name: player.name, playerName: player.name, basePrice: player.basePrice });
+        return {
+          ...state,
+          timerRunning: false,
+          playerResults: {
+            ...state.playerResults,
+            [player.id]: { status: 'unsold', teamId: null, priceLakhs: 0, viaRTM: false, bidHistory: [] }
+          },
+          lastSaleBanner: { type: 'unsold', playerId: player.id, teamId: null, amountLakhs: 0, ts: Date.now() },
+          commentary: line,
+          commentaryFeed: pushCommentary(state.commentaryFeed, line)
+        };
+      }
+
+      const { teamId: winnerTeamId, amountLakhs } = state.currentBid;
+      const winnerState = state.teams[winnerTeamId];
+      const line = generateCommentary('sold', {
+        playerName: player.name,
+        teamName: TEAM_MAP[winnerTeamId].name,
+        teamShort: winnerTeamId,
+        amount: amountLakhs
+      });
+
+      return {
+        ...state,
+        timerRunning: false,
+        teams: {
+          ...state.teams,
+          [winnerTeamId]: {
+            ...winnerState,
+            purseLakhs: winnerState.purseLakhs - amountLakhs,
+            spentLakhs: winnerState.spentLakhs + amountLakhs,
+            playerIds: [...winnerState.playerIds, player.id]
+          }
+        },
+        playerResults: {
+          ...state.playerResults,
+          [player.id]: { status: 'sold', teamId: winnerTeamId, priceLakhs: amountLakhs, bidHistory: state.currentBidsLog }
+        },
+        lastSaleBanner: { type: 'sold', playerId: player.id, teamId: winnerTeamId, amountLakhs, ts: Date.now() },
+        commentary: line,
+        commentaryFeed: pushCommentary(state.commentaryFeed, line)
+      };
+    }
+
+    case 'NEXT_PLAYER': {
+      const targetId = action.playerId || findNextPlayerId(state.queue, state.playerResults, state.currentPlayerId);
+      if (!targetId) {
+        return {
+          ...state,
+          lastSaleBanner: null,
+          currentPlayerId: null,
+          timerRunning: false,
+          auctionEnded: true,
+          screen: 'results',
+          commentary: generateCommentary('host_ended')
+        };
+      }
+      const player = PLAYER_MAP[targetId];
+      const line = generateCommentary('new_player', {
+        name: player.name,
+        basePrice: player.basePrice,
+        category: player.category,
+        country: player.country
+      });
+      return {
+        ...state,
+        currentPlayerId: targetId,
+        currentBid: null,
+        currentBidsLog: [],
+        recentTwoTeams: [],
+        lastSaleBanner: null,
+        surpriseActive: null,
+        rtmPrompt: null,
+        timerSeconds: state.rules.countdownSeconds,
+        timerRunning: true,
+        commentary: line,
+        commentaryFeed: pushCommentary(state.commentaryFeed, line)
+      };
+    }
+
+    case 'END_AUCTION': {
+      const line = generateCommentary('host_ended');
+      return {
+        ...state,
+        timerRunning: false,
+        lastSaleBanner: null,
+        rtmPrompt: null,
+        auctionEnded: true,
+        screen: 'results',
+        commentary: line,
+        commentaryFeed: pushCommentary(state.commentaryFeed, line)
+      };
+    }
+
+    case 'CLEAR_BANNER':
+      return { ...state, lastSaleBanner: null };
+
+    case 'TRIGGER_SURPRISE': {
+      const remaining = state.queue.filter((id) => !state.playerResults[id] && id !== state.currentPlayerId);
+      if (remaining.length === 0) return state;
+      const pickedId = remaining[Math.floor(Math.random() * remaining.length)];
+      const player = PLAYER_MAP[pickedId];
+      const line = generateCommentary('surprise', { name: player.name });
+      return {
+        ...state,
+        currentPlayerId: pickedId,
+        currentBid: null,
+        currentBidsLog: [],
+        recentTwoTeams: [],
+        lastSaleBanner: null,
+        rtmPrompt: null,
+        timerSeconds: state.rules.countdownSeconds,
+        timerRunning: true,
+        surpriseActive: { playerId: pickedId, ts: Date.now() },
+        commentary: line,
+        commentaryFeed: pushCommentary(state.commentaryFeed, line)
+      };
+    }
+
+    case 'CLEAR_SURPRISE':
+      return { ...state, surpriseActive: null };
+
+    case 'REQUEUE_UNSOLD': {
+      const nextResults = { ...state.playerResults };
+      const reQueued = [];
+      for (const [pid, res] of Object.entries(nextResults)) {
+        if (res.status === 'unsold') {
+          delete nextResults[pid];
+          reQueued.push(pid);
+        }
+      }
+      if (reQueued.length === 0) return state;
+      return {
+        ...state,
+        playerResults: nextResults,
+        currentPlayerId: reQueued[0],
+        currentBid: null,
+        currentBidsLog: [],
+        lastSaleBanner: null,
+        auctionEnded: false,
+        timerSeconds: state.rules.countdownSeconds,
+        timerRunning: true,
+        screen: 'auction',
+        commentary: `Accelerated Round! ${reQueued.length} unsold players return under the hammer!`
+      };
+    }
+
+    case 'ADD_CHAT_MESSAGE': {
+      const msg = {
+        id: `m_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        sender: action.sender,
+        teamId: action.teamId || null,
+        isHost: Boolean(action.isHost),
+        isVoice: Boolean(action.isVoice),
+        text: action.text.slice(0, 240),
+        ts: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      };
+      return {
+        ...state,
+        chatMessages: [...state.chatMessages, msg].slice(-60)
+      };
+    }
+
+    case 'PROPOSE_TRADE': {
+      if (!state.auctionEnded) return state; // Strictly post-auction!
+      const trade = { id: `tr_${Date.now()}`, ...action.payload, status: 'pending', ts: Date.now() };
+      return { ...state, trades: [trade, ...state.trades] };
+    }
+
+    case 'RESOLVE_TRADE': {
+      if (!state.auctionEnded) return state;
+      const { tradeId, accept } = action;
+      const trade = state.trades.find((t) => t.id === tradeId);
+      if (!trade || trade.status !== 'pending') return state;
+
+      if (!accept) {
+        return { ...state, trades: state.trades.map((t) => (t.id === tradeId ? { ...t, status: 'rejected' } : t)) };
+      }
+
+      const fromTeam = state.teams[trade.fromTeamId];
+      const toTeam = state.teams[trade.toTeamId];
+      const offeredPlayer = PLAYER_MAP[trade.offeredPlayerId];
+      const requestedPlayer = trade.requestedPlayerId ? PLAYER_MAP[trade.requestedPlayerId] : null;
+      const cashLakhs = Number(trade.cashFromToToLakhs) || 0;
+
+      if (!fromTeam.playerIds.includes(offeredPlayer?.id)) return state;
+      if (requestedPlayer && !toTeam.playerIds.includes(requestedPlayer.id)) return state;
+
+      const newFromPurse = fromTeam.purseLakhs - cashLakhs;
+      const newToPurse = toTeam.purseLakhs + cashLakhs;
+      if (newFromPurse < 0 || newToPurse < 0) return state;
+
+      const fromPlayerIds = fromTeam.playerIds.filter((id) => id !== offeredPlayer.id);
+      const toPlayerIds = requestedPlayer ? toTeam.playerIds.filter((id) => id !== requestedPlayer.id) : [...toTeam.playerIds];
+      toPlayerIds.push(offeredPlayer.id);
+      if (requestedPlayer) fromPlayerIds.push(requestedPlayer.id);
+
+      if (fromPlayerIds.length > state.rules.maxSquadSize || toPlayerIds.length > state.rules.maxSquadSize) return state;
+      const fromOs = fromPlayerIds.filter((id) => PLAYER_MAP[id]?.isOverseas).length;
+      const toOs = toPlayerIds.filter((id) => PLAYER_MAP[id]?.isOverseas).length;
+      if (fromOs > state.rules.overseasLimit || toOs > state.rules.overseasLimit) return state;
+
+      const summary = `${fromTeam.teamId} traded ${offeredPlayer.name} to ${toTeam.teamId}${requestedPlayer ? ` for ${requestedPlayer.name}` : ''}${cashLakhs ? ` + ${formatCurrency(Math.abs(cashLakhs))}` : ''}.`;
+      const line = generateCommentary('trade', { summary });
+
+      const nextResults = { ...state.playerResults };
+      if (nextResults[offeredPlayer.id]) nextResults[offeredPlayer.id] = { ...nextResults[offeredPlayer.id], teamId: toTeam.teamId };
+      if (requestedPlayer && nextResults[requestedPlayer.id]) nextResults[requestedPlayer.id] = { ...nextResults[requestedPlayer.id], teamId: fromTeam.teamId };
+
+      return {
+        ...state,
+        teams: {
+          ...state.teams,
+          [trade.fromTeamId]: { ...fromTeam, purseLakhs: newFromPurse, spentLakhs: fromTeam.spentLakhs + cashLakhs, playerIds: fromPlayerIds },
+          [trade.toTeamId]: { ...toTeam, purseLakhs: newToPurse, spentLakhs: Math.max(0, toTeam.spentLakhs - cashLakhs), playerIds: toPlayerIds }
+        },
+        playerResults: nextResults,
+        trades: state.trades.map((t) => (t.id === tradeId ? { ...t, status: 'accepted' } : t)),
+        lastSaleBanner: { type: 'trade', summary, ts: Date.now() },
+        commentary: line,
+        commentaryFeed: pushCommentary(state.commentaryFeed, line)
+      };
+    }
+
+    case 'HYDRATE_SESSION':
+      return { ...action.state, timerRunning: false };
+
+    case 'RESET_ALL': {
+      localStorage.removeItem(STORAGE_KEY);
+      return buildFreshState(DEFAULT_RULES);
+    }
+
+    default:
+      return state;
+  }
+}
+
+export function AuctionProvider({ children }) {
+  const [savedExists, setSavedExists] = useState(() => Boolean(loadSavedState()));
+  const [state, dispatch] = useReducer(auctionReducer, undefined, () => {
+    const saved = loadSavedState();
+    if (saved) {
+      return { ...saved, screen: 'welcome', timerRunning: false, lastSaleBanner: null, surpriseActive: null };
+    }
+    return buildFreshState(DEFAULT_RULES);
+  });
+
+  const [muted, setMuted] = useState(false);
+  const [volume, setVolume] = useState(0.65);
+  const [voiceAnnouncer, setVoiceAnnouncer] = useState(false);
+  const [toast, setToast] = useState(null);
+  const timerRef = useRef(null);
+  const autoNextRef = useRef(null);
+
+  const speakLine = (text) => {
+    if (!voiceAnnouncer || muted || typeof window === 'undefined' || !window.speechSynthesis) return;
+    try {
+      window.speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(text);
+      u.rate = 1.06;
+      u.volume = Math.max(0.1, volume);
+      window.speechSynthesis.speak(u);
+    } catch {
+      // Ignore synthesis errors
+    }
+  };
+
+  const showToast = (message, tone = 'info') => {
+    setToast({ message, tone, id: Date.now() });
+    setTimeout(() => {
+      setToast((curr) => (curr && Date.now() - curr.id >= 2900 ? null : curr));
+    }, 3000);
+  };
+
+  useEffect(() => {
+    try {
+      const hasProgress = state.participants.length > 0 || Object.keys(state.playerResults).length > 0 || state.screen !== 'welcome';
+      if (hasProgress) {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...state, lastSaleBanner: null, surpriseActive: null, timerRunning: false }));
+        setSavedExists(true);
+      }
+    } catch {
+      // Ignore quota
+    }
+  }, [state]);
+
+  // Continuous 10-second countdown (no pause/resume!)
+  useEffect(() => {
+    clearInterval(timerRef.current);
+    if (state.screen === 'auction' && !state.auctionEnded && state.timerRunning && !state.rtmPrompt && !state.lastSaleBanner) {
+      timerRef.current = setInterval(() => {
+        dispatch({ type: 'TICK_TIMER' });
+      }, 1000);
+    }
+    return () => clearInterval(timerRef.current);
+  }, [state.screen, state.auctionEnded, state.timerRunning, state.rtmPrompt, state.lastSaleBanner]);
+
+  const prevTimerRef = useRef(state.timerSeconds);
+  useEffect(() => {
+    if (state.screen === 'auction' && !state.auctionEnded && state.timerRunning && !state.rtmPrompt && !state.lastSaleBanner) {
+      if (state.timerSeconds !== prevTimerRef.current) {
+        if (state.timerSeconds <= 3 && state.timerSeconds > 0) {
+          audioEngine.playTick(true);
+          if (state.currentBid) {
+            speakLine(state.timerSeconds === 3 ? 'Going once' : state.timerSeconds === 2 ? 'Going twice' : 'Final call');
+          }
+        } else if (state.timerSeconds > 3) {
+          audioEngine.playTick(false);
+        }
+        if (state.timerSeconds === 0) {
+          dispatch({ type: 'RESOLVE_LOT' });
+        }
+      }
+    }
+    prevTimerRef.current = state.timerSeconds;
+  }, [state.timerSeconds, state.screen, state.auctionEnded, state.timerRunning, state.rtmPrompt, state.lastSaleBanner]);
+
+  useEffect(() => {
+    clearTimeout(autoNextRef.current);
+    if (state.rtmPrompt) {
+      audioEngine.playRTM();
+      speakLine(`Right to Match opportunity for ${TEAM_MAP[state.rtmPrompt.rtmTeamId]?.name}`);
+      return;
+    }
+    if (state.lastSaleBanner?.type === 'sold') {
+      const p = PLAYER_MAP[state.lastSaleBanner.playerId];
+      const t = TEAM_MAP[state.lastSaleBanner.teamId];
+      audioEngine.playSold(state.lastSaleBanner.teamId);
+      speakLine(`Sold! ${p?.name} to ${t?.name} for ${formatCurrency(state.lastSaleBanner.amountLakhs)}`);
+      autoNextRef.current = setTimeout(() => dispatch({ type: 'NEXT_PLAYER' }), state.rules.autoNextDelayMs || 2800);
+    } else if (state.lastSaleBanner?.type === 'unsold') {
+      const p = PLAYER_MAP[state.lastSaleBanner.playerId];
+      audioEngine.playUnsold();
+      speakLine(`${p?.name} goes unsold`);
+      autoNextRef.current = setTimeout(() => dispatch({ type: 'NEXT_PLAYER' }), 2100);
+    } else if (state.lastSaleBanner?.type === 'trade') {
+      audioEngine.playTrade();
+      autoNextRef.current = setTimeout(() => dispatch({ type: 'CLEAR_BANNER' }), 2400);
+    }
+    return () => clearTimeout(autoNextRef.current);
+  }, [state.lastSaleBanner, state.rtmPrompt, state.rules.autoNextDelayMs]);
+
+  useEffect(() => {
+    if (!state.surpriseActive) return;
+    audioEngine.playSurprise();
+    const t = setTimeout(() => dispatch({ type: 'CLEAR_SURPRISE' }), 2300);
+    return () => clearTimeout(t);
+  }, [state.surpriseActive]);
+
+  // Lightweight AI rival bidding loop (only when aiRivalsEnabled is ON on this single-device session)
+  useEffect(() => {
+    if (
+      state.screen !== 'auction' ||
+      state.auctionEnded ||
+      !state.timerRunning ||
+      state.rtmPrompt ||
+      state.lastSaleBanner ||
+      !state.aiRivalsEnabled ||
+      !state.currentPlayerId
+    ) {
+      return;
+    }
+    const player = PLAYER_MAP[state.currentPlayerId];
+    if (!player) return;
+    // Skip AI if an AI team is already leading
+    if (state.currentBid && state.currentBid.teamId !== state.myTeamId) {
+      // Occasionally trigger a second AI rival war bid early in the clock
+      if (state.timerSeconds < 7 || state.currentBid.amountLakhs > player.basePrice * 5) return;
+    }
+
+    const maxValuation = Math.round(
+      player.basePrice * (player.rating >= 93 ? 8.5 : player.rating >= 88 ? 6 : player.rating >= 83 ? 4 : 2.5)
+    );
+    const nextMin = getMinimumNextBid(state.currentBid?.amountLakhs || 0, player.basePrice, Boolean(state.currentBid));
+    if (nextMin > maxValuation) return;
+
+    const delay = state.currentBid ? 1600 + Math.floor(Math.random() * 2000) : 2400 + Math.floor(Math.random() * 1800);
+    const t = setTimeout(() => {
+      const candidates = Object.values(state.teams).filter((ts) => {
+        if (!ts.isActive || ts.teamId === state.myTeamId || ts.teamId === state.currentBid?.teamId) return false;
+        return canTeamBuyPlayer(ts, player, nextMin, state.rules).ok && ts.purseLakhs >= nextMin + 400;
+      });
+      if (candidates.length === 0) return;
+      const chosen = candidates[Math.floor(Math.random() * candidates.length)];
+      audioEngine.playBid();
+      dispatch({ type: 'PLACE_BID', teamId: chosen.teamId, amountLakhs: nextMin, participantName: chosen.ownerName, isAI: true });
+    }, delay);
+
+    return () => clearTimeout(t);
+  }, [
+    state.screen,
+    state.auctionEnded,
+    state.timerRunning,
+    state.rtmPrompt,
+    state.lastSaleBanner,
+    state.aiRivalsEnabled,
+    state.currentPlayerId,
+    state.currentBid,
+    state.myTeamId,
+    state.timerSeconds
+  ]);
+
+  // If RTM prompt belongs to an AI team, auto-decide after 1.8s
+  useEffect(() => {
+    if (!state.rtmPrompt || !state.aiRivalsEnabled) return;
+    if (state.rtmPrompt.rtmTeamId === state.myTeamId) return;
+    const t = setTimeout(() => {
+      const player = PLAYER_MAP[state.rtmPrompt.playerId];
+      const useIt = player ? player.rating >= 86 : false;
+      dispatch({ type: 'RESOLVE_RTM', useRTM: useIt });
+    }, 1800);
+    return () => clearTimeout(t);
+  }, [state.rtmPrompt, state.aiRivalsEnabled, state.myTeamId]);
+
+  const actions = useMemo(() => ({
+    setScreen: (screen) => dispatch({ type: 'SET_SCREEN', screen }),
+    newAuction: () => {
+      audioEngine.playHammer();
+      dispatch({ type: 'NEW_AUCTION' });
+    },
+    resumeAuction: () => {
+      const saved = loadSavedState();
+      if (!saved) {
+        showToast('No saved auction found in this browser.', 'error');
+        return;
+      }
+      dispatch({ type: 'HYDRATE_SESSION', state: saved });
+      if (saved.auctionEnded) dispatch({ type: 'SET_SCREEN', screen: 'results' });
+      else if (saved.participants.length > 0 && saved.myTeamId) dispatch({ type: 'SET_SCREEN', screen: 'auction' });
+      else dispatch({ type: 'SET_SCREEN', screen: 'teams' });
+      showToast('Previous auction resumed!', 'gold');
+    },
+    joinByCode: (code) => {
+      const clean = (code || '').trim().toUpperCase();
+      if (!clean) {
+        showToast('Enter a valid invitation code.', 'error');
+        return false;
+      }
+      const saved = loadSavedState();
+      if (saved && saved.inviteCode.toUpperCase() === clean) {
+        dispatch({ type: 'HYDRATE_SESSION', state: saved });
+        dispatch({ type: 'SET_SCREEN', screen: saved.auctionEnded ? 'results' : saved.participants.length > 0 ? 'auction' : 'teams' });
+        showToast(`Joined local session ${clean}!`, 'gold');
+        return true;
+      }
+      dispatch({ type: 'NEW_AUCTION', inviteCode: clean });
+      showToast(`Started local session for code ${clean} (frontend-only mode).`, 'info');
+      return true;
+    },
+    updateRules: (rules) => {
+      dispatch({ type: 'UPDATE_RULES', rules });
+      showToast('Auction rules updated!', 'gold');
+    },
+    setHostConfig: (cfg) => dispatch({ type: 'SET_HOST_CONFIG', ...cfg }),
+    selectDeviceTeam: (teamId, ownerName) => dispatch({ type: 'SELECT_DEVICE_TEAM', teamId, ownerName }),
+    setMyTeam: (teamId) => dispatch({ type: 'SELECT_DEVICE_TEAM', teamId }),
+    setParticipants: (participants) => dispatch({ type: 'SET_PARTICIPANTS', participants }),
+    startAuction: () => {
+      if (state.participants.length === 0 || !state.myTeamId) {
+        showToast('Please select your franchise first!', 'error');
+        return;
+      }
+      audioEngine.playHammer();
+      dispatch({ type: 'START_AUCTION' });
+    },
+    placeBid: (amountLakhs) => {
+      const teamId = state.myTeamId;
+      if (!teamId) {
+        showToast('No team selected!', 'error');
+        return false;
+      }
+      const player = PLAYER_MAP[state.currentPlayerId];
+      const teamState = state.teams[teamId];
+      if (!player || !teamState) return false;
+      const check = canTeamBuyPlayer(teamState, player, amountLakhs, state.rules);
+      if (!check.ok) {
+        showToast(check.reason, 'error');
+        return false;
+      }
+      const minBid = getMinimumNextBid(state.currentBid?.amountLakhs || 0, player.basePrice, Boolean(state.currentBid));
+      if (state.currentBid && amountLakhs < minBid) {
+        showToast(`Minimum next bid is ${formatCurrency(minBid)}.`, 'error');
+        return false;
+      }
+      if (!state.currentBid && amountLakhs < player.basePrice) {
+        showToast(`Opening bid must be at least ${formatCurrency(player.basePrice)}.`, 'error');
+        return false;
+      }
+      audioEngine.playBid();
+      dispatch({ type: 'PLACE_BID', teamId, amountLakhs, participantName: teamState.ownerName });
+      speakLine(`${teamId} bids ${formatCurrency(amountLakhs)}`);
+      return true;
+    },
+    sellNow: () => dispatch({ type: 'RESOLVE_LOT' }),
+    resolveRTM: (useRTM) => dispatch({ type: 'RESOLVE_RTM', useRTM }),
+    endAuction: () => {
+      audioEngine.playHammer();
+      dispatch({ type: 'END_AUCTION' });
+      showToast('Auction ended! Trade Center is now unlocked.', 'gold');
+    },
+    advanceAfterSale: () => {
+      dispatch({ type: 'NEXT_PLAYER' });
+    },
+    bringPlayerToBlock: (playerId) => {
+      if (!state.isHost) {
+        showToast('Only Host can summon players manually.', 'error');
+        return;
+      }
+      dispatch({ type: 'NEXT_PLAYER', playerId });
+    },
+    triggerSurprise: () => dispatch({ type: 'TRIGGER_SURPRISE' }),
+    requeueUnsold: () => dispatch({ type: 'REQUEUE_UNSOLD' }),
+    sendChatMessage: ({ text, teamId = state.myTeamId, sender = null, isHost = false, isVoice = false }) => {
+      const clean = (text || '').trim();
+      if (!clean) return;
+      const ownerName = isHost ? state.hostName || 'HOST' : state.teams[teamId]?.ownerName || teamId || 'Spectator';
+      dispatch({ type: 'ADD_CHAT_MESSAGE', sender: sender || ownerName, teamId: isHost ? null : teamId, isHost, isVoice, text: clean });
+      if (isVoice) showToast('Voice message posted to auction chat!', 'gold');
+    },
+    proposeTrade: (payload) => {
+      if (!state.auctionEnded) {
+        showToast('Trades unlock after the auction concludes!', 'error');
+        return;
+      }
+      dispatch({ type: 'PROPOSE_TRADE', payload });
+      showToast('Trade proposal sent!', 'gold');
+    },
+    resolveTrade: (tradeId, accept) => {
+      dispatch({ type: 'RESOLVE_TRADE', tradeId, accept });
+      showToast(accept ? 'Trade accepted & rosters updated!' : 'Trade proposal rejected.', accept ? 'gold' : 'info');
+    },
+    resetAll: () => {
+      dispatch({ type: 'RESET_ALL' });
+      setSavedExists(false);
+      showToast('Auction data cleared.', 'info');
+    },
+    toggleMute: () => {
+      setMuted((m) => {
+        audioEngine.setMuted(!m);
+        if (!m && typeof window !== 'undefined' && window.speechSynthesis) window.speechSynthesis.cancel();
+        return !m;
+      });
+    },
+    toggleVoiceAnnouncer: () => {
+      setVoiceAnnouncer((v) => {
+        const next = !v;
+        showToast(next ? 'Voice Auctioneer ON' : 'Voice Auctioneer OFF', 'info');
+        return next;
+      });
+    },
+    changeVolume: (v) => {
+      setVolume(v);
+      audioEngine.setVolume(v);
+    },
+    showToast
+  }), [state.currentPlayerId, state.currentBid, state.teams, state.rules, state.myTeamId, state.participants, state.auctionEnded, state.isHost, state.hostName, voiceAnnouncer, muted, volume]);
+
+  const stats = useMemo(() => {
+    const entries = Object.entries(state.playerResults);
+    const sold = entries.filter(([, r]) => r.status === 'sold');
+    const unsold = entries.filter(([, r]) => r.status === 'unsold');
+
+    let mostExpensive = null;
+    let cheapest = null;
+    let totalSpentLakhs = 0;
+
+    for (const [pid, res] of sold) {
+      totalSpentLakhs += res.priceLakhs;
+      const p = PLAYER_MAP[pid];
+      if (!p) continue;
+      if (!mostExpensive || res.priceLakhs > mostExpensive.priceLakhs) mostExpensive = { player: p, ...res };
+      if (!cheapest || res.priceLakhs < cheapest.priceLakhs) cheapest = { player: p, ...res };
+    }
+
+    const activeTeams = Object.values(state.teams).filter((t) => t.isActive || t.playerIds.length > 0);
+    let highestSpendingTeam = null;
+    let mostActiveBidder = null;
+    for (const t of activeTeams) {
+      if (!highestSpendingTeam || t.spentLakhs > highestSpendingTeam.spentLakhs) highestSpendingTeam = t;
+      if (!mostActiveBidder || (t.bidsCount || 0) > (mostActiveBidder.bidsCount || 0)) mostActiveBidder = t;
+    }
+
+    return {
+      totalPlayers: PLAYERS.length,
+      soldCount: sold.length,
+      unsoldCount: unsold.length,
+      remainingCount: PLAYERS.length - entries.length,
+      totalSpentLakhs,
+      mostExpensive,
+      cheapest,
+      highestSpendingTeam,
+      mostActiveBidder
+    };
+  }, [state.playerResults, state.teams]);
+
+  return (
+    <AuctionContext.Provider value={{ state, actions, stats, savedExists, muted, volume, voiceAnnouncer, toast }}>
+      {children}
+    </AuctionContext.Provider>
+  );
+}
+
+export function useAuction() {
+  const ctx = useContext(AuctionContext);
+  if (!ctx) throw new Error('useAuction must be used inside AuctionProvider');
+  return ctx;
+}
