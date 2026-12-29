@@ -5,6 +5,7 @@ export const DEFAULT_RULES = {
   initialPurseLakhs: 12000, // ₹120 Cr
   countdownSeconds: 10,
   maxTeams: 10,
+  rtmCardsPerTeam: 0,
   minSquadSize: 18,
   maxSquadSize: 25,
   overseasLimit: 8,

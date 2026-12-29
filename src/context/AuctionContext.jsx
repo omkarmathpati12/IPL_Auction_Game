@@ -36,6 +36,9 @@ function updateInviteUrl(inviteCode) {
 
 function createInitialTeamsState(rules) {
   const obj = {};
+  const rtmCardsPerTeam = Number.isFinite(rules.rtmCardsPerTeam)
+    ? rules.rtmCardsPerTeam
+    : DEFAULT_RULES.rtmCardsPerTeam;
   for (const t of TEAMS) {
     obj[t.id] = {
       teamId: t.id,
@@ -43,7 +46,7 @@ function createInitialTeamsState(rules) {
       isActive: false,
       purseLakhs: rules.initialPurseLakhs,
       spentLakhs: 0,
-      rtmRemaining: rules.rtmCardsPerTeam,
+      rtmRemaining: rtmCardsPerTeam,
       playerIds: [],
       bidsCount: 0
     };
@@ -52,26 +55,27 @@ function createInitialTeamsState(rules) {
 }
 
 function buildFreshState(rules = DEFAULT_RULES, inviteCode = generateInviteCode()) {
+  const auctionRules = { ...DEFAULT_RULES, ...rules };
   const queue = buildUniqueAuctionQueue(PLAYERS);
   return {
     version: 2,
     inviteCode,
     screen: 'welcome', // 'welcome' | 'teams' | 'auction' | 'results'
-    rules: { ...rules },
+    rules: auctionRules,
     participants: [], // Strictly 1 human team on this device (+ optional AI rivals)
     waitingForTeams: false,
     myTeamId: null, // Strictly locked single team for this device
     aiRivalsEnabled: true, // Simulates rival IPL franchises on single-device play
     isHost: false,
     hostName: 'Auction Host',
-    teams: createInitialTeamsState(rules),
+    teams: createInitialTeamsState(auctionRules),
     queue,
     currentPlayerId: queue[0] || null,
     playerResults: {},
     currentBid: null,
     currentBidsLog: [],
     recentTwoTeams: [],
-    timerSeconds: rules.countdownSeconds,
+    timerSeconds: auctionRules.countdownSeconds,
     timerRunning: false,
     auctionEnded: false, // Trades unlock strictly when true!
     rtmPrompt: null,
@@ -169,7 +173,7 @@ function auctionReducer(state, action) {
     }
 
     case 'UPDATE_RULES': {
-      const nextRules = { ...state.rules, ...action.rules };
+      const nextRules = { ...DEFAULT_RULES, ...state.rules, ...action.rules };
       const hasSales = Object.keys(state.playerResults).length > 0;
       const nextTeams = { ...state.teams };
       if (!hasSales) {
