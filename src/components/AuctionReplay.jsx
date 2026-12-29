@@ -6,7 +6,7 @@ import { formatCurrency } from '../data/auctionRules.js';
 import { TeamLogo } from './TeamLogo.jsx';
 
 export function AuctionReplay({ playerResults, stats, onClose }) {
-  const entries = Object.entries(playerResults).reverse();
+  const entries = Object.entries(playerResults || {}).reverse();
 
   return (
     <div className="fixed inset-0 z-[75] flex items-center justify-center bg-slate-950/80 p-3 backdrop-blur-md sm:p-5">
