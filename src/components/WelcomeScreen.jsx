@@ -1,10 +1,10 @@
 import React, { useState } from 'react';
 import { motion } from 'framer-motion';
-import { Gavel, Play, Users, Share2, ShieldCheck, Trophy, Zap, ArrowRight, BookOpen } from 'lucide-react';
+import { Gavel, Play, Users, Share2, ShieldCheck, Trophy, Zap, ArrowRight, BookOpen, Bot } from 'lucide-react';
 import { TEAMS } from '../data/teams.js';
 import { TeamLogo } from './TeamLogo.jsx';
 
-export function WelcomeScreen({ savedExists, inviteCode, onStartNew, onResume, onJoinCode, onOpenRules, onOpenShare }) {
+export function WelcomeScreen({ savedExists, inviteCode, onStartNew, onStartSolo, onResume, onJoinCode, onOpenRules, onOpenShare }) {
   const [showJoin, setShowJoin] = useState(false);
   const [codeInput, setCodeInput] = useState(() => {
     if (typeof window !== 'undefined') {
@@ -50,17 +50,28 @@ export function WelcomeScreen({ savedExists, inviteCode, onStartNew, onResume, o
           war-room chat &amp; mic talk, and trade players once the auction concludes.
         </p>
 
-        {/* Single Clear Primary CTA + Distinct Secondary Actions (no duplicates) */}
-        <div className="mt-8 flex w-full max-w-xl flex-col items-center justify-center gap-3 sm:flex-row sm:flex-wrap">
+        {/* Single Clear Primary CTA + Single Player vs AI + Resume/Join */}
+        <div className="mt-8 flex w-full max-w-2xl flex-col items-center justify-center gap-3 sm:flex-row sm:flex-wrap">
           <motion.button
             whileHover={{ scale: 1.03 }}
             whileTap={{ scale: 0.97 }}
             type="button"
             onClick={onStartNew}
-            className="animate-border-glow flex w-full items-center justify-center gap-2.5 rounded-2xl bg-gradient-to-r from-amber-500 via-yellow-400 to-amber-500 px-8 py-4 font-display text-xl font-extrabold uppercase tracking-wider text-slate-950 shadow-xl transition sm:w-auto"
+            className="animate-border-glow flex w-full items-center justify-center gap-2.5 rounded-2xl bg-gradient-to-r from-amber-500 via-yellow-400 to-amber-500 px-7 py-3.5 font-display text-xl font-extrabold uppercase tracking-wider text-slate-950 shadow-xl transition sm:w-auto"
           >
             <Gavel className="h-5 w-5" />
             Start New Auction
+          </motion.button>
+
+          <motion.button
+            whileHover={{ scale: 1.03 }}
+            whileTap={{ scale: 0.97 }}
+            type="button"
+            onClick={onStartSolo}
+            className="flex w-full items-center justify-center gap-2 rounded-2xl border border-sky-400/60 bg-sky-500/20 px-6 py-3.5 font-display text-xl font-extrabold uppercase tracking-wider text-sky-200 shadow-lg transition hover:bg-sky-500/30 sm:w-auto"
+          >
+            <Bot className="h-5 w-5 text-sky-300" />
+            Single Player vs AI
           </motion.button>
 
           {savedExists && (

@@ -5,7 +5,7 @@ import { PLAYER_MAP } from '../data/players.js';
 import { formatCurrency, getMinimumNextBid } from '../data/auctionRules.js';
 import { TeamLogo } from './TeamLogo.jsx';
 
-// Ultra-clean, zero-lag single BID button that auto-increments by official IPL slabs.
+// Ultra-clean, zero-lag single BID button locked to your chosen franchise.
 export function BidControls({
   myTeamId,
   teamsState,

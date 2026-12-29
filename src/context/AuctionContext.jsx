@@ -134,7 +134,11 @@ function auctionReducer(state, action) {
 
     case 'NEW_AUCTION': {
       const fresh = buildFreshState(state.rules, action.inviteCode || generateInviteCode());
-      return { ...fresh, screen: 'teams' };
+      return {
+        ...fresh,
+        aiRivalsEnabled: typeof action.aiRivalsEnabled === 'boolean' ? action.aiRivalsEnabled : true,
+        screen: 'teams'
+      };
     }
 
     case 'UPDATE_RULES': {
@@ -678,13 +682,12 @@ export function AuctionProvider({ children }) {
     return () => clearTimeout(t);
   }, [state.surpriseActive]);
 
-  // Lightweight AI rival bidding loop (only when aiRivalsEnabled is ON on this single-device session)
+  // Smart AI rival bidding loop (does NOT reset on every 1s timerSeconds tick!)
   useEffect(() => {
     if (
       state.screen !== 'auction' ||
       state.auctionEnded ||
       !state.timerRunning ||
-      state.rtmPrompt ||
       state.lastSaleBanner ||
       !state.aiRivalsEnabled ||
       !state.currentPlayerId
@@ -693,11 +696,6 @@ export function AuctionProvider({ children }) {
     }
     const player = PLAYER_MAP[state.currentPlayerId];
     if (!player) return;
-    // Skip AI if an AI team is already leading
-    if (state.currentBid && state.currentBid.teamId !== state.myTeamId) {
-      // Occasionally trigger a second AI rival war bid early in the clock
-      if (state.timerSeconds < 7 || state.currentBid.amountLakhs > player.basePrice * 5) return;
-    }
 
     const maxValuation = Math.round(
       player.basePrice * (player.rating >= 93 ? 8.5 : player.rating >= 88 ? 6 : player.rating >= 83 ? 4 : 2.5)
@@ -705,7 +703,14 @@ export function AuctionProvider({ children }) {
     const nextMin = getMinimumNextBid(state.currentBid?.amountLakhs || 0, player.basePrice, Boolean(state.currentBid));
     if (nextMin > maxValuation) return;
 
-    const delay = state.currentBid ? 1600 + Math.floor(Math.random() * 2000) : 2400 + Math.floor(Math.random() * 1800);
+    // If another AI team is already leading, only counter-bid ~45% of the time (and cap at 5x base) so players can also sell naturally
+    if (state.currentBid && state.currentBid.teamId !== state.myTeamId) {
+      if (state.currentBid.amountLakhs > player.basePrice * 4.5 || Math.random() > 0.45) {
+        return;
+      }
+    }
+
+    const delay = state.currentBid ? 1200 + Math.floor(Math.random() * 1400) : 1500 + Math.floor(Math.random() * 1200);
     const t = setTimeout(() => {
       const candidates = Object.values(state.teams).filter((ts) => {
         if (!ts.isActive || ts.teamId === state.myTeamId || ts.teamId === state.currentBid?.teamId) return false;
@@ -722,32 +727,23 @@ export function AuctionProvider({ children }) {
     state.screen,
     state.auctionEnded,
     state.timerRunning,
-    state.rtmPrompt,
     state.lastSaleBanner,
     state.aiRivalsEnabled,
     state.currentPlayerId,
     state.currentBid,
-    state.myTeamId,
-    state.timerSeconds
+    state.myTeamId
   ]);
-
-  // If RTM prompt belongs to an AI team, auto-decide after 1.8s
-  useEffect(() => {
-    if (!state.rtmPrompt || !state.aiRivalsEnabled) return;
-    if (state.rtmPrompt.rtmTeamId === state.myTeamId) return;
-    const t = setTimeout(() => {
-      const player = PLAYER_MAP[state.rtmPrompt.playerId];
-      const useIt = player ? player.rating >= 86 : false;
-      dispatch({ type: 'RESOLVE_RTM', useRTM: useIt });
-    }, 1800);
-    return () => clearTimeout(t);
-  }, [state.rtmPrompt, state.aiRivalsEnabled, state.myTeamId]);
 
   const actions = useMemo(() => ({
     setScreen: (screen) => dispatch({ type: 'SET_SCREEN', screen }),
     newAuction: () => {
       audioEngine.playHammer();
-      dispatch({ type: 'NEW_AUCTION' });
+      dispatch({ type: 'NEW_AUCTION', aiRivalsEnabled: true });
+    },
+    startSoloMode: () => {
+      audioEngine.playHammer();
+      dispatch({ type: 'NEW_AUCTION', aiRivalsEnabled: true });
+      showToast('Single Player vs 9 AI Franchises ready! Pick your team.', 'gold');
     },
     resumeAuction: () => {
       const saved = loadSavedState();

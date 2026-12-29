@@ -142,6 +142,7 @@ function AuctionAppShell() {
                 savedExists={savedExists}
                 inviteCode={state.inviteCode}
                 onStartNew={actions.newAuction}
+                onStartSolo={actions.startSoloMode}
                 onResume={actions.resumeAuction}
                 onJoinCode={actions.joinByCode}
                 onOpenRules={() => setModal('rules')}
