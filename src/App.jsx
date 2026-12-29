@@ -155,6 +155,8 @@ function AuctionAppShell() {
             <motion.div key="teams" initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}>
               <TeamSelection
                 myTeamId={state.myTeamId}
+                participants={state.participants}
+                waitingForTeams={state.waitingForTeams}
                 isHost={state.isHost}
                 hostName={state.hostName}
                 aiRivalsEnabled={state.aiRivalsEnabled}

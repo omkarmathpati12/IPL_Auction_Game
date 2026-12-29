@@ -39,6 +39,7 @@ function buildFreshState(rules = DEFAULT_RULES, inviteCode = generateInviteCode(
     screen: 'welcome', // 'welcome' | 'teams' | 'auction' | 'results'
     rules: { ...rules },
     participants: [], // Strictly 1 human team on this device (+ optional AI rivals)
+    waitingForTeams: false,
     myTeamId: null, // Strictly locked single team for this device
     aiRivalsEnabled: true, // Simulates rival IPL franchises on single-device play
     isHost: false,
@@ -127,6 +128,11 @@ function deduplicateParticipants(participants = []) {
   });
 }
 
+function areAllTeamsSelected(participants = []) {
+  const selectedTeamIds = new Set(participants.map((participant) => participant?.teamId).filter(Boolean));
+  return TEAMS.every((team) => selectedTeamIds.has(team.id));
+}
+
 function auctionReducer(state, action) {
   switch (action.type) {
     case 'SET_SCREEN':
@@ -136,7 +142,7 @@ function auctionReducer(state, action) {
       const fresh = buildFreshState(state.rules, action.inviteCode || generateInviteCode());
       return {
         ...fresh,
-        aiRivalsEnabled: typeof action.aiRivalsEnabled === 'boolean' ? action.aiRivalsEnabled : true,
+        aiRivalsEnabled: typeof action.aiRivalsEnabled === 'boolean' ? action.aiRivalsEnabled : false,
         screen: 'teams'
       };
     }
@@ -228,8 +234,11 @@ function auctionReducer(state, action) {
       };
     }
 
+    case 'WAIT_FOR_TEAMS':
+      return { ...state, waitingForTeams: true };
+
     case 'START_AUCTION': {
-      if (state.participants.length === 0 || !state.myTeamId) return state;
+      if (!state.myTeamId || !areAllTeamsSelected(state.participants)) return state;
       const nextPlayerId = state.currentPlayerId && !state.playerResults[state.currentPlayerId]
         ? state.currentPlayerId
         : findNextPlayerId(state.queue, state.playerResults, null);
@@ -240,6 +249,7 @@ function auctionReducer(state, action) {
 
       return {
         ...state,
+        waitingForTeams: false,
         screen: nextPlayerId ? 'auction' : 'results',
         auctionEnded: !nextPlayerId,
         currentPlayerId: nextPlayerId,
@@ -619,6 +629,13 @@ export function AuctionProvider({ children }) {
     }
   }, [state]);
 
+  useEffect(() => {
+    if (state.waitingForTeams && areAllTeamsSelected(state.participants)) {
+      audioEngine.playHammer();
+      dispatch({ type: 'START_AUCTION' });
+    }
+  }, [state.waitingForTeams, state.participants]);
+
   // Continuous 10-second countdown (no pause/resume!)
   useEffect(() => {
     clearInterval(timerRef.current);
@@ -738,7 +755,7 @@ export function AuctionProvider({ children }) {
     setScreen: (screen) => dispatch({ type: 'SET_SCREEN', screen }),
     newAuction: () => {
       audioEngine.playHammer();
-      dispatch({ type: 'NEW_AUCTION', aiRivalsEnabled: true });
+      dispatch({ type: 'NEW_AUCTION', aiRivalsEnabled: false });
     },
     startSoloMode: () => {
       audioEngine.playHammer();
@@ -785,6 +802,11 @@ export function AuctionProvider({ children }) {
     startAuction: () => {
       if (state.participants.length === 0 || !state.myTeamId) {
         showToast('Please select your franchise first!', 'error');
+        return;
+      }
+      if (!areAllTeamsSelected(state.participants)) {
+        dispatch({ type: 'WAIT_FOR_TEAMS' });
+        showToast(`Waiting for all ${TEAMS.length} franchises to select a team.`, 'info');
         return;
       }
       audioEngine.playHammer();

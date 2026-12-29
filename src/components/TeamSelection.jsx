@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { motion } from 'framer-motion';
-import { ArrowRight, Volume2, Crown, Lock, BookOpen, Bot } from 'lucide-react';
+import { ArrowRight, Volume2, Crown, Lock, BookOpen } from 'lucide-react';
 import { TEAMS, TEAM_MAP } from '../data/teams.js';
 import { formatCurrency } from '../data/auctionRules.js';
 import { TeamLogo } from './TeamLogo.jsx';
@@ -9,6 +9,8 @@ import { audioEngine } from './AudioManager.jsx';
 // Strictly ONE team selected per device! No duplicate or multi-team claiming on the same device.
 export function TeamSelection({
   myTeamId,
+  participants,
+  waitingForTeams,
   isHost,
   hostName,
   aiRivalsEnabled,
@@ -27,6 +29,7 @@ export function TeamSelection({
   };
 
   const selectedTeam = myTeamId ? TEAM_MAP[myTeamId] : null;
+  const selectedTeamCount = new Set(participants.map((participant) => participant.teamId)).size;
 
   return (
     <div className="mx-auto w-full max-w-5xl px-2.5 py-3 sm:px-6 sm:py-6">
@@ -70,19 +73,6 @@ export function TeamSelection({
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 sm:col-span-7 sm:justify-end">
-          <label className="flex cursor-pointer items-center gap-1.5 rounded-xl border border-sky-400/35 bg-sky-500/10 px-3 py-2 text-[11px] font-bold text-sky-200">
-            <input
-              type="checkbox"
-              checked={aiRivalsEnabled}
-              onChange={(e) => {
-                onSetHostConfig({ aiRivalsEnabled: e.target.checked });
-                if (myTeamId) setTimeout(() => onSelectDeviceTeam(myTeamId, ownerName), 0);
-              }}
-              className="h-3.5 w-3.5 accent-sky-400"
-            />
-            <Bot className="h-3.5 w-3.5 text-sky-300" /> AI Rivals
-          </label>
-
           <label className="flex cursor-pointer items-center gap-1.5 rounded-xl border border-amber-400/35 bg-amber-500/10 px-3 py-2 text-[11px] font-bold text-amber-200">
             <input
               type="checkbox"
@@ -151,20 +141,25 @@ export function TeamSelection({
         </button>
 
         <div className="flex w-full flex-col items-center gap-2 sm:w-auto sm:flex-row">
+          <span className={`text-xs font-semibold ${waitingForTeams ? 'text-amber-300' : 'text-slate-400'}`}>
+            {waitingForTeams
+              ? `Waiting for teams: ${selectedTeamCount}/${TEAMS.length} selected`
+              : `${selectedTeamCount}/${TEAMS.length} teams selected`}
+          </span>
           {selectedTeam && (
             <span className="text-xs font-semibold text-emerald-300">
-              Locked: <strong>{selectedTeam.name}</strong> {aiRivalsEnabled ? 'vs 9 AI Rivals' : '(Solo/Host)'}
+              Locked: <strong>{selectedTeam.name}</strong> {aiRivalsEnabled ? 'vs 9 AI Rivals' : '(Human-controlled)'}
             </span>
           )}
           <motion.button
             whileHover={myTeamId ? { scale: 1.02 } : undefined}
             whileTap={myTeamId ? { scale: 0.98 } : undefined}
             type="button"
-            disabled={!myTeamId}
+            disabled={!myTeamId || waitingForTeams}
             onClick={onStartAuction}
             className="animate-border-glow flex w-full items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-amber-500 via-yellow-400 to-amber-500 px-7 py-3 font-display text-lg font-extrabold uppercase tracking-wider text-slate-950 disabled:cursor-not-allowed disabled:opacity-40 sm:w-auto"
           >
-            Enter Live Auction <ArrowRight className="h-5 w-5" />
+            {waitingForTeams ? 'Waiting for Teams' : 'Enter Live Auction'} <ArrowRight className="h-5 w-5" />
           </motion.button>
         </div>
       </div>
